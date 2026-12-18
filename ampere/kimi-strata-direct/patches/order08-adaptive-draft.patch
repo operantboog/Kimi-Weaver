@@ -1,0 +1,157 @@
+--- /var/tmp/wp6-s1-strata/llama-revision/common/speculative.cpp	2026-12-06 15:08:28.984692421 -0800
++++ direct-read-report/strata-direct/order08/speculative.cpp	2026-12-10 00:15:20.859598592 -0800
+@@ -8,6 +8,7 @@
+ #include "ngram-cache.h"
+ #include "ngram-map.h"
+ #include "ngram-mod.h"
++#include "k31_strata_prompt_lookup.hpp"
+ #include "sampling.h"
+ 
+ #include <algorithm>
+@@ -1647,7 +1648,26 @@
+ extern const llama_vocab * k31_sampler_target_vocab();
+ 
+ // v11 + WP4-S4: Phase-Aware (<think> k<=2 vs. response k<=6) Online Controller + Two-Stage LoopGuard for DSpark
+-struct k31_phase_adapt_ctrl {
++struct k31_phase_adapt_estimates {
++    float                  surv_ewma[2][6]     = {
++        { 0.68f, 0.46f, 0.31f, 0.21f, 0.14f, 0.09f },
++        { 0.84f, 0.71f, 0.60f, 0.50f, 0.42f, 0.35f },
++    };
++    float                  cum_conf_ewma[2][6] = {
++        { 0.42f, 0.22f, 0.12f, 0.07f, 0.04f, 0.025f },
++        { 0.72f, 0.54f, 0.40f, 0.30f, 0.22f, 0.16f },
++    };
++    float                  step_us_ewma[2][4]  = {
++        { 126000.0f, 133000.0f, 152000.0f, 171000.0f },
++        { 126000.0f, 133000.0f, 152000.0f, 171000.0f },
++    };
++    uint32_t               raw_seen[2][4]      = {{0}};
++    uint32_t               step_obs[2][4]      = {{0}};
++    uint64_t               phase_steps[2]      = {0, 0};
++    uint64_t               bucket_picks[2][4]  = {{0}};
++};
++
++struct k31_phase_adapt_ctrl : k31_phase_adapt_estimates {
+     struct seq_state {
+         int                      phase              = 0; // 0 = THINK, 1 = ANSWER/RESPONSE
+         bool                     used_xml_think     = false;
+@@ -1678,23 +1698,6 @@
+ 
+     std::vector<seq_state> seqs;
+     pending_meas_state     pending_meas;
+-    float                  surv_ewma[2][6]     = {
+-        { 0.68f, 0.46f, 0.31f, 0.21f, 0.14f, 0.09f },
+-        { 0.84f, 0.71f, 0.60f, 0.50f, 0.42f, 0.35f },
+-    };
+-    float                  cum_conf_ewma[2][6] = {
+-        { 0.42f, 0.22f, 0.12f, 0.07f, 0.04f, 0.025f },
+-        { 0.72f, 0.54f, 0.40f, 0.30f, 0.22f, 0.16f },
+-    };
+-    float                  step_us_ewma[2][4]  = {
+-        { 126000.0f, 133000.0f, 152000.0f, 171000.0f },
+-        { 126000.0f, 133000.0f, 152000.0f, 171000.0f },
+-    };
+-    uint32_t               raw_seen[2][4]      = {{0}};
+-    uint32_t               step_obs[2][4]      = {{0}};
+-    uint64_t               phase_steps[2]      = {0, 0};
+-    uint64_t               bucket_picks[2][4]  = {{0}};
+-
+     static void write_loop_alarm(int val) {
+         if (FILE * fp = std::fopen("/dev/shm/k31_loop_alarm", "w")) {
+             std::fprintf(fp, "%d\n", val);
+@@ -2128,6 +2131,12 @@
+         if (seq_id >= 0 && seq_id < (llama_seq_id) draw_seed.size()) {
+             draw_seed[seq_id] = -1;
+         }
++        if (n_seq == 1 && seq_id == 0 &&
++            k31_draft_policy::env_float("LLAMA_DSPARK_REQUEST_LOCAL", 0) == 1.0f) {
++            static_cast<k31_phase_adapt_estimates &>(phase_ctrl) = {};
++            online_calibrator = {};
++            probe_states[seq_id] = {};
++        }
+         phase_ctrl.on_begin(seq_id, params.ctx_dft, prompt);
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+@@ -3439,6 +3448,8 @@
+ 
+     // shared across all sequences
+     common_ngram_mod mod;
++    const bool prompt_only;
++    k31_strata_order8::PromptLookup prompt_lookup;
+ 
+     // enable trace logging if LLAMA_TRACE is set
+     const bool verbose;
+@@ -3463,6 +3474,7 @@
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MOD, n_seq, params.ngram_mod.n_max)
+         , params(params.ngram_mod)
+         , mod(params.ngram_mod.n_match, 4*1024*1024)
++        , prompt_only(n_seq == 1 && k31_draft_policy::env_float("LLAMA_K31_PROMPT_ONLY_NGRAM", 0) == 1.0f)
+         , verbose(std::getenv("LLAMA_TRACE") != nullptr)
+         , target_vocab(params.draft.ctx_tgt ? llama_model_get_vocab(llama_get_model(params.draft.ctx_tgt)) : nullptr) {
+         static_assert(sizeof(llama_token) == sizeof(common_ngram_mod::entry_t));
+@@ -3481,12 +3493,23 @@
+         sinfos.resize(n_seq);
+     }
+ 
++    static bool text_token(const llama_vocab * vocab, llama_token token) {
++        return vocab && token >= 0 && token < llama_vocab_n_tokens(vocab) &&
++               !llama_vocab_is_control(vocab, token) && !llama_vocab_is_eog(vocab, token);
++    }
++
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         auto & sinfo = sinfos[seq_id];
+ 
+         sinfo.i_last = 0;
+         sinfo.n_draft_last = 0;
+ 
++        if (prompt_only) {
++            const auto * vocab = target_vocab ? target_vocab : k31_sampler_target_vocab();
++            prompt_lookup.prepare(prompt, [&](llama_token token) { return text_token(vocab, token); });
++            return;
++        }
++
+         const size_t n = mod.get_n();
+         if (prompt.size() < n) {
+             return;
+@@ -3519,6 +3542,31 @@
+ 
+         sinfo.n_draft_last = 0;
+ 
++        if (prompt_only) {
++            const int think_mode = policy.in_think(seq_id, dparams) ? policy.skip_ngram_think : 0;
++            if (k31_is_loop_alarm_active() || (think_mode != 0 && think_mode != 2)) {
++                result.clear();
++                return;
++            }
++            const auto * vocab = target_vocab ? target_vocab : k31_sampler_target_vocab();
++            result = prompt_lookup.propose(prompt, dparams.id_last,
++                policy.limit(seq_id, dparams, params.n_max), params.n_min,
++                [&](llama_token token) { return text_token(vocab, token); });
++            if (!result.empty() && think_mode == 2) {
++                std::string pieces;
++                const size_t first = prompt.size() > 15 ? prompt.size() - 15 : 0;
++                const auto append = [&](llama_token token) {
++                    pieces += text_token(vocab, token) ? common_token_to_piece(vocab, token) : "\n";
++                };
++                for (size_t i = first; i < prompt.size(); ++i) append(prompt[i]);
++                append(dparams.id_last);
++                for (const auto token : result) append(token);
++                if (!k31_code_or_math_cue(pieces)) result.clear();
++            }
++            sinfo.n_draft_last = result.size();
++            return;
++        }
++
+         const size_t cur_len = prompt.size();
+         if (cur_len < mod.get_n()) {
+             return;
+@@ -3633,7 +3681,7 @@
+     }
+ 
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+-        if (is_other) {
++        if (is_other || prompt_only) {
+             return;
+         }
+ 

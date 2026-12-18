@@ -1,0 +1,29 @@
+# Build outputs and compiled binaries
+build/
+**/build/
+*.o
+*.so
+*.so.*
+*.a
+*.d
+*.log
+*.receipt.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Model weights, sidecars, state vaults, and local secrets
+*.gguf
+*.bin
+*.v21
+*.matry12s
+*.safetensors
+.env
+*.env
+
+# Temporary test files
+chimera_matry12s_*
+*.tmp

@@ -1,0 +1,24 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3715,2 +3715,3 @@
+ #include "k31_kda_6proj_stitch.cuh"
++#include "k31_kda_tail_stitch.cuh"
+ #else
+@@ -3759,2 +3760,7 @@
+
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    const bool tail_enabled = k31_tail::selected() && (!use_cuda_graph || cuda_graph_update_required) &&
++        !ggml_cuda_fusion_disabled() && !ggml_cuda_kda_6proj_probe_config().enabled &&
++        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X;
++#endif
+     k31_resmix::Stitch resmix;
+@@ -3933,2 +3939,9 @@
+                     protect_kda = kda->plan.pending();
++                }
++                if (tail_enabled && !should_launch_concurrent_events) {
++                    const int skip = k31_tail::visit(*cuda_ctx, cgraph, i, kda, protect_kda);
++                    if (skip) {
++                        i += skip;
++                        continue;
++                    }
+                 }

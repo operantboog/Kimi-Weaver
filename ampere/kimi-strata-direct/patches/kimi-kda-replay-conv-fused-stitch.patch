@@ -1,0 +1,32 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3724,2 +3724,3 @@
+ #include "k31_kda_tail_stitch.cuh"
++#include "k31_kda_replay_conv_fused.cuh"
+ #include "k31_latent_router_stitch.cuh"
+@@ -3770,2 +3771,7 @@
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    k31_replay::Stitch replay;
++    const bool replay_on = k31_replay::selected() && (!use_cuda_graph || cuda_graph_update_required);
++    const bool replay_eligible = replay_on && !kda && !ggml_cuda_fusion_disabled() &&
++        !ggml_cuda_kda_6proj_probe_config().enabled &&
++        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X;
+     const bool tail_enabled = k31_tail::selected() && (!use_cuda_graph || cuda_graph_update_required) &&
+@@ -3932,2 +3938,11 @@
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                if (replay_on && (node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_CONT) &&
++                    (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++                    const int skip = replay.visit(*cuda_ctx, cgraph, i,
++                        replay_eligible && !should_launch_concurrent_events);
++                    if (skip) {
++                        i += skip;
++                        continue;
++                    }
++                }
+                 if (k31_dsa::current && !should_launch_concurrent_events &&
+@@ -4100,2 +4115,5 @@
+             }
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            if (replay_on) replay.finish();
++#endif
+             resmix.finish();

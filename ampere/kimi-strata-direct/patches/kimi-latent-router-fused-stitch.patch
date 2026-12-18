@@ -1,0 +1,47 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3714,6 +3714,7 @@ static void ggml_cuda_graph_end_chunk(ggml_backend_cuda_context * cuda_ctx, ggml
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ #include "k31_kda_6proj_stitch.cuh"
+ #include "k31_kda_tail_stitch.cuh"
++#include "k31_latent_router_stitch.cuh"
+ #else
+ namespace k31_kda6 { struct Stitch {}; }
+ #endif
+@@ -3762,6 +3763,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+     const bool tail_enabled = k31_tail::selected() && (!use_cuda_graph || cuda_graph_update_required) &&
+         !ggml_cuda_fusion_disabled() && !ggml_cuda_kda_6proj_probe_config().enabled &&
+         ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X;
++    const bool latent_enabled = k31_latent::ready(cuda_ctx->device) && (!use_cuda_graph || cuda_graph_update_required) &&
++        !ggml_cuda_fusion_disabled() &&
++        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X;
+ #endif
+     k31_resmix::Stitch resmix;
+     if (!use_cuda_graph || cuda_graph_update_required) {
+@@ -3945,6 +3949,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                         continue;
+                     }
+                 }
++                if (latent_enabled && !should_launch_concurrent_events && !protect_kda) {
++                    const int skip = k31_latent::visit(*cuda_ctx, cgraph, i);
++                    if (skip) {
++                        i += skip;
++                        continue;
++                    }
++                }
+ #endif
+                 int nodes_to_skip = protect_kda || ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+@@ -4200,6 +4211,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         kda->grid.prepare(); // occupancy queries outside capture
+         kda->reserve(*cuda_ctx, cgraph); // reserve VMM scratch before capture & nested stitches
+     }
++    if (k31_latent::selected() && (!use_cuda_graph || cuda_graph_update_required) &&
++        !ggml_cuda_fusion_disabled() &&
++        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X) {
++        k31_latent::prepare(cuda_ctx->device); // occupancy queries outside capture
++    }
+ #endif
+ 
+     if (use_cuda_graph && cuda_graph_update_required) {

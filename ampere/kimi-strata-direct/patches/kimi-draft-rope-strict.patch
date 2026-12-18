@@ -1,0 +1,171 @@
+diff --git a/ggml/include/k31-draft-rope.h b/ggml/include/k31-draft-rope.h
+new file mode 100644
+index 0000000..dddd1fb
+--- /dev/null
++++ b/ggml/include/k31-draft-rope.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include <cstdlib>
++#include "ggml.h"
++
++// Stage k11 ggml_rope_impl initializes the unused n_past word to zero.
++// Keep the choice on the RoPE node itself, including across fusion and graph capture.
++namespace k31_draft_rope {
++constexpr int tag = 0x4b335250;
++
++inline bool enabled() {
++    const char * value = std::getenv("K31_DRAFT_ROPE_STRICT");
++    if (!value || (value[0] == '0' && !value[1])) {
++        return false;
++    }
++    if (value[0] == '1' && !value[1]) {
++        return true;
++    }
++    GGML_ABORT("K31_DRAFT_ROPE_STRICT expects exactly 0 or 1");
++}
++
++inline ggml_tensor * mark(ggml_tensor * node) {
++    static const bool strict = enabled();
++    if (strict) {
++        GGML_ASSERT(node->op == GGML_OP_ROPE && node->op_params[0] == 0);
++        node->op_params[0] = tag;
++    }
++    return node;
++}
++
++inline bool marked(const ggml_tensor * node) {
++    return node->op == GGML_OP_ROPE && node->op_params[0] == tag;
++}
++} // namespace k31_draft_rope
+diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
+index 14dada5..d8911ac 100644
+--- a/ggml/src/ggml-cuda/CMakeLists.txt
++++ b/ggml/src/ggml-cuda/CMakeLists.txt
+@@ -209,6 +209,17 @@ if (CUDAToolkit_FOUND)
+
+     set(CUDA_CXX_FLAGS "")
+
++    # Compile a second, namespaced forward implementation. Never change the
++    # options of the original target or enable device linking on its hot path.
++    add_library(k31-draft-rope-strict OBJECT rope.cu)
++    set_target_properties(k31-draft-rope-strict PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
++    target_include_directories(k31-draft-rope-strict PRIVATE "$<TARGET_PROPERTY:ggml-cuda,INCLUDE_DIRECTORIES>")
++    target_compile_definitions(k31-draft-rope-strict PRIVATE
++        "$<TARGET_PROPERTY:ggml-cuda,COMPILE_DEFINITIONS>" K31_STRICT_ROPE_OBJECT)
++    target_compile_options(k31-draft-rope-strict PRIVATE
++        -extended-lambda --ftz=false --prec-div=false --prec-sqrt=false)
++    target_sources(ggml-cuda PRIVATE $<TARGET_OBJECTS:k31-draft-rope-strict>)
++
+     set(CUDA_FLAGS -use_fast_math -extended-lambda)
+
+     if (GGML_CUDA_DEBUG)
+diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
+index 09891d0..0b35ca9 100644
+--- a/ggml/src/ggml-cuda/rope.cu
++++ b/ggml/src/ggml-cuda/rope.cu
+@@ -2,6 +2,31 @@
+ #include "ggml-cuda/common.cuh"
+ #include "ggml.h"
+ #include "rope.cuh"
++#include "k31-draft-rope.h"
++
++namespace k31_strict {
++void ggml_cuda_op_rope(ggml_backend_cuda_context &, ggml_tensor *);
++void ggml_cuda_op_rope_fused(ggml_backend_cuda_context &, ggml_tensor *, ggml_tensor *);
++void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context &,
++        ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *);
++}
++
++#ifdef K31_STRICT_ROPE_OBJECT
++namespace k31_strict {
++// Retain the fast phase and YaRN helpers. Only cosf/sinf in rope_yarn
++// should switch to ordinary CUDA math. Host theta_scale still uses libm.
++static __host__ __device__ inline float powf(float x, float y) {
++#ifdef __CUDA_ARCH__
++    return __powf(x, y);
++#else
++    return ::powf(x, y);
++#endif
++}
++
++static __device__ inline float logf(float x) {
++    return __logf(x);
++}
++#endif
+
+ struct rope_corr_dims {
+     float v[2];
+@@ -754,14 +779,26 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
+ }
+
+ void ggml_cuda_op_rope(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++#ifndef K31_STRICT_ROPE_OBJECT
++    if (k31_draft_rope::marked(dst)) {
++        return k31_strict::ggml_cuda_op_rope(ctx, dst);
++    }
++#endif
+     ggml_cuda_op_rope_impl<true>(ctx, dst);
+ }
+
++#ifndef K31_STRICT_ROPE_OBJECT
+ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_op_rope_impl<false>(ctx, dst);
+ }
++#endif
+
+ void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rope, ggml_tensor * set_rows) {
++#ifndef K31_STRICT_ROPE_OBJECT
++    if (k31_draft_rope::marked(rope)) {
++        return k31_strict::ggml_cuda_op_rope_fused(ctx, rope, set_rows);
++    }
++#endif
+     ggml_cuda_op_rope_impl<true>(ctx, rope, set_rows);
+ }
+
+@@ -932,6 +969,11 @@ static void rms_norm_mul_rope_cuda(
+
+ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+         ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows) {
++#ifndef K31_STRICT_ROPE_OBJECT
++    if (k31_draft_rope::marked(rope)) {
++        return k31_strict::ggml_cuda_op_rms_norm_mul_rope_fused(ctx, rms_norm, mul, rope, set_rows);
++    }
++#endif
+     const ggml_tensor * x = rms_norm->src[0];
+     const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+
+@@ -1023,3 +1065,7 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+         GGML_ABORT("fatal error");
+     }
+ }
++
++#ifdef K31_STRICT_ROPE_OBJECT
++} // namespace k31_strict
++#endif
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 04749df..116d0b1 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "k31-draft-rope.h"
+
+ #include "llama-impl.h"
+ #include "llama-kv-cache.h"
+@@ -304,13 +305,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
+         return cur;
+     }
+
+-    return rope_type == GGML_ROPE_TYPE_MROPE
++    ggml_tensor * result = rope_type == GGML_ROPE_TYPE_MROPE
+         ? ggml_rope_multi(ctx0, cur, pos, nullptr,
+                 n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                 ext_factor, attn_factor, beta_fast, beta_slow)
+         : ggml_rope_ext(ctx0, cur, pos, model.layers[0].rope_freqs,
+                 n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                 ext_factor, attn_factor, beta_fast, beta_slow);
++    return k31_draft_rope::mark(result);
+ }
+
+ // write one layer's injected K/V to its (sub-)cache

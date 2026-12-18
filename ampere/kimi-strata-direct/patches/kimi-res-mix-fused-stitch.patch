@@ -1,0 +1,58 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3397,6 +3397,19 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+     GGML_UNUSED(backend);
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "k31_res_mix_stitch.cuh"
++#else
++namespace k31_resmix {
++struct Stitch {
++    void begin(int, int, bool) {}
++    bool active() const { return false; }
++    int visit(ggml_backend_cuda_context &, const ggml_cgraph *, int) { return -1; }
++    void finish() const {}
++};
++} // namespace k31_resmix
++#endif
++
+ #ifdef USE_CUDA_GRAPH
+ static bool ggml_cuda_graph_debug_enabled() {
+     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
+@@ -3737,6 +3750,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+         }
+     }
+ 
++    k31_resmix::Stitch resmix;
++    if (!use_cuda_graph || cuda_graph_update_required) {
++        resmix.begin(cuda_ctx->device, ggml_cuda_info().devices[cuda_ctx->device].cc, ggml_cuda_fusion_disabled());
++    }
++
+ #ifdef USE_CUDA_GRAPH
+     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
+     const int         chunk_size = ggml_cuda_graph_chunk_size();
+@@ -3886,6 +3904,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     continue;
+                 }
+ 
++                if (resmix.active() && !should_launch_concurrent_events && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
++                    const int resmix_skip = resmix.visit(*cuda_ctx, cgraph, i);
++                    if (resmix_skip >= 0) {
++                        i += resmix_skip;
++                        continue;
++                    }
++                }
++
+                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                     continue;
+                 }
+@@ -4009,6 +4035,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     try_launch_concurrent_event(node);
+                }
+             }
++            resmix.finish();
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
