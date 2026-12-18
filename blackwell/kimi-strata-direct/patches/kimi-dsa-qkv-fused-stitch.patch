@@ -1,0 +1,25 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3411,2 +3411,6 @@
+ #endif
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "k31_dsa_qkv_stitch.cuh"
++#endif
++
+
+@@ -3913,2 +3917,9 @@
+
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                if (k31_dsa::current && !should_launch_concurrent_events &&
++                    (node->flags & GGML_TENSOR_FLAG_COMPUTE) && (!kda || !kda->plan.pending()) &&
++                    k31_dsa::current->visit(*cuda_ctx, cgraph, i)) {
++                    continue;
++                }
++#endif
+                 if (resmix.active() && !should_launch_concurrent_events && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+@@ -4181,2 +4192,5 @@
+
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    k31_dsa::Stitch dsa(*cuda_ctx, cgraph, !use_cuda_graph || cuda_graph_update_required);
++#endif
+     std::unique_ptr<k31_kda6::Stitch> kda;

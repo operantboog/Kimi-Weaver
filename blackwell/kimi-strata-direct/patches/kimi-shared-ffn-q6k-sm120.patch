@@ -1,0 +1,10 @@
+--- a/ggml/src/ggml-cuda/k31_shared_ffn_q6k_stitch.cuh
++++ b/ggml/src/ggml-cuda/k31_shared_ffn_q6k_stitch.cuh
+@@ -23,5 +23,6 @@
+ inline void prepare(int device) {
+     if (!selected() || ggml_cuda_fusion_disabled() || ggml_cuda_kda_6proj_probe_config().enabled ||
+-        ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_AMPERE_GA10X) return;
++        !(ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_AMPERE_GA10X ||
++          ggml_cuda_info().devices[device].cc >= GGML_CUDA_CC_BLACKWELL)) return;
+     auto &slot = cache(device);
+     if (!slot.ready) slot.ready = slot.grid.prepare() == cudaSuccess;

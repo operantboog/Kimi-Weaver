@@ -1,0 +1,536 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1088,10 +1088,37 @@
+ static std::condition_variable ggml_cuda_lock_cv;
+ static std::atomic<int> ggml_cuda_lock_counter;
+ 
++static constexpr const char * k31_aux_reject_names[] = {
++    "begin_op", "shared_node", "shared_destination", "shared_source", "end_marker",
++    "adjacency", "routed_geometry", "routed_destination", "routed_input", "alias", "concurrency",
++};
++static_assert(sizeof(k31_aux_reject_names) / sizeof(*k31_aux_reject_names) == size_t(ggml_cuda_k31_aux_reject::count));
++
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+ 
++    auto & aux = stream_context().strata_aux;
++    if (aux.planned || aux.dispatched) {
++        GGML_LOG_INFO("[STRATA-FFN-AUX-COUNTS] rank=%d planned=%" PRIu64 " unsupported=%" PRIu64
++            " alias_overlap=%" PRIu64 " no_scratch=%" PRIu64 " dispatched=%" PRIu64 " replayed=%" PRIu64 "\n",
++            device, aux.planned, aux.unsupported, aux.alias_overlap, aux.no_scratch, aux.dispatched, aux.replayed);
++        for (size_t reason = 0; reason < aux.rejection_counts.size(); ++reason) {
++            if (aux.rejection_counts[reason]) {
++                GGML_LOG_INFO("[STRATA-FFN-AUX-REJECT-COUNT] rank=%d reason=%s count=%" PRIu64 "\n",
++                    device, k31_aux_reject_names[reason], aux.rejection_counts[reason]);
++            }
++        }
++    }
++    if (aux.output) {
++        ggml_cuda_set_device(device);
++        CUDA_CHECK(cudaEventDestroy(aux.fork));
++        CUDA_CHECK(cudaEventDestroy(aux.done));
++        for (auto event : {aux.origin, aux.shared_start, aux.shared_end, aux.routed_start, aux.routed_end}) {
++            if (event) CUDA_CHECK(cudaEventDestroy(event));
++        }
++        CUDA_CHECK(cudaFree(aux.output));
++    }
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
+@@ -3464,7 +3491,8 @@
+ }
+ 
+ // end the capture of current stream segment; skip empty 0-node segments cleanly, otherwise instantiate/launch & append to schedule
+-static void ggml_cuda_graph_end_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t & n_chunks) {
++static void ggml_cuda_graph_end_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t & n_chunks,
++        ggml_cuda_graph::exec_kind kind = ggml_cuda_graph::exec_kind::chunk) {
+     cudaGraph_t cuda_graph = nullptr;
+     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+ 
+@@ -3489,9 +3517,189 @@
+     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+ 
+     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+-    graph->schedule.push_back({ false, idx });
++    graph->schedule.push_back({kind, idx});
+ }
+ #endif // USE_CUDA_GRAPH
++
++static k31_shared_aux::span ggml_cuda_k31_memory_span(const ggml_tensor * tensor) {
++    return tensor ? k31_shared_aux::checked_span(reinterpret_cast<uintptr_t>(tensor->data), ggml_nbytes(tensor))
++                  : k31_shared_aux::span{};
++}
++
++static int ggml_cuda_k31_reject(ggml_backend_cuda_context & ctx, ggml_cuda_k31_aux_reject reason, const ggml_tensor * tensor) {
++    const size_t index = size_t(reason);
++    auto & count = ctx.stream_context().strata_aux.rejection_counts[index];
++    if (++count == 1) {
++        GGML_LOG_INFO("[STRATA-FFN-AUX-REJECT] rank=%d reason=%s node=%s op=%s buffer=%s\n",
++            ctx.device, k31_aux_reject_names[index], tensor ? tensor->name : "<none>",
++            tensor ? ggml_op_name(tensor->op) : "<none>",
++            tensor && tensor->buffer ? ggml_backend_buffer_name(tensor->buffer) : "<none>");
++    }
++    return reason == ggml_cuda_k31_aux_reject::alias ? -2 : -1;
++}
++
++static int ggml_cuda_k31_aux_tail(ggml_backend_cuda_context & ctx, const ggml_cgraph & graph, int first) {
++    using namespace k31_shared_aux;
++    using reject = ggml_cuda_k31_aux_reject;
++    if (strcmp(graph.nodes[first]->name, begin_node) != 0 || graph.nodes[first]->op != GGML_OP_MUL_MAT) {
++        return ggml_cuda_k31_reject(ctx, reject::begin_op, graph.nodes[first]);
++    }
++
++    int last = first;
++    const int limit = std::min(first + 20, graph.n_nodes - 1);
++    const auto * local = ggml_backend_cuda_buffer_type(ctx.device);
++    for (; last < limit; ++last) {
++        const auto * item = graph.nodes[last];
++        if (ggml_cuda_is_view_or_noop(item)) continue;
++        if ((item->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++                (item->op != GGML_OP_MUL_MAT && item->op != GGML_OP_SCALE &&
++                 item->op != GGML_OP_MUL && item->op != GGML_OP_UNARY)) {
++            return ggml_cuda_k31_reject(ctx, reject::shared_node, item);
++        }
++        if (!item->buffer || item->buffer->buft != local) {
++            return ggml_cuda_k31_reject(ctx, reject::shared_destination, item);
++        }
++        for (auto * src : item->src) {
++            if (src && (!src->buffer || src->buffer->buft != local)) {
++                return ggml_cuda_k31_reject(ctx, reject::shared_source, src);
++            }
++        }
++        if (strncmp(item->name, end_prefix, sizeof(end_prefix) - 1) == 0) break;
++    }
++    if (last >= limit || graph.nodes[last]->op != GGML_OP_MUL_MAT) {
++        return ggml_cuda_k31_reject(ctx, reject::end_marker, graph.nodes[last]);
++    }
++
++    const auto * routed = graph.nodes[last + 1];
++    if (!is_k31_strata_cuda_op(routed)) {
++        return ggml_cuda_k31_reject(ctx, reject::adjacency, routed);
++    }
++    if (routed->src[2] || routed->src[1]->ne[2] != 1 ||
++            routed->ne[0] != latent_width || routed->ne[1] <= 0 || routed->ne[1] > max_rows ||
++            ggml_nbytes(routed) > output_bytes) {
++        return ggml_cuda_k31_reject(ctx, reject::routed_geometry, routed);
++    }
++    if (!ggml_cuda_k31_memory_span(routed) || !routed->buffer || routed->buffer->buft != local) {
++        return ggml_cuda_k31_reject(ctx, reject::routed_destination, routed);
++    }
++    const auto input = ggml_cuda_k31_memory_span(routed->src[0]);
++    const auto logits = ggml_cuda_k31_memory_span(routed->src[1]);
++    if (!input || !routed->src[0]->buffer || routed->src[0]->buffer->buft != local) {
++        return ggml_cuda_k31_reject(ctx, reject::routed_input, routed->src[0]);
++    }
++    if (!logits || !routed->src[1]->buffer || routed->src[1]->buffer->buft != local) {
++        return ggml_cuda_k31_reject(ctx, reject::routed_input, routed->src[1]);
++    }
++
++    for (int i = first; i <= last; ++i) {
++        const auto * shared = graph.nodes[i];
++        if (ggml_cuda_is_view_or_noop(shared)) continue;
++        const auto written = ggml_cuda_k31_memory_span(shared);
++        if (!written) return ggml_cuda_k31_reject(ctx, reject::shared_destination, shared);
++        if (overlaps(written, input) || overlaps(written, logits)) {
++            return ggml_cuda_k31_reject(ctx, reject::alias, shared);
++        }
++    }
++    return last + 1;
++}
++
++static bool ggml_cuda_k31_aux_prepare(ggml_backend_cuda_context & ctx, bool capturing) {
++    using namespace k31_shared_aux;
++    auto & aux = ctx.stream_context().strata_aux;
++    if (aux.output) return true;
++    if (capturing || !ggml_cuda_info().devices[ctx.device].vmm ||
++            ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_AMPERE_GA10X) return false;
++
++    size_t free = 0, total = 0;
++    CUDA_CHECK(cudaMemGetInfo(&free, &total));
++    char pci[32]{};
++    CUDA_CHECK(cudaDeviceGetPCIBusId(pci, sizeof(pci), ggml_cuda_get_physical_device(ctx.device)));
++    const char * headless = std::getenv("K31_GPU_HEADLESS");
++    const bool verified_headless = headless && strcmp(headless, "1") == 0 && std::getenv("K31_GPU_TEARDOWN_MARKER");
++    const size_t floor_mib = strstr(pci, "46:00.0") && !verified_headless ? 1800 : 512;
++    constexpr size_t mib = size_t(1) << 20;
++    if (free < (floor_mib + 128) * mib) {
++        if (!aux.budget_warning) {
++            GGML_LOG_WARN("[STRATA-FFN-AUX] rank=%d fallback=headroom free_mib=%zu floor_mib=%zu\n",
++                ctx.device, free / mib, floor_mib);
++            aux.budget_warning = true;
++        }
++        return false;
++    }
++    CUDA_CHECK(cudaEventCreateWithFlags(&aux.fork, cudaEventDisableTiming));
++    CUDA_CHECK(cudaEventCreateWithFlags(&aux.done, cudaEventDisableTiming));
++    CUDA_CHECK(cudaMalloc(&aux.output, output_bytes));
++    const char * timing = std::getenv("K31_STRATA_SHARED_FFN_AUX_TRACE");
++    if (timing) {
++        char * end = nullptr;
++        const long count = std::strtol(timing, &end, 10);
++        if (end != timing && !*end && count > 0 && count <= 128) aux.trace_samples = unsigned(count);
++    }
++    if (aux.trace_samples) {
++        for (auto * event : {&aux.origin, &aux.shared_start, &aux.shared_end, &aux.routed_start, &aux.routed_end}) {
++            CUDA_CHECK(cudaEventCreate(event));
++        }
++    }
++    ctx.curr_stream_no = stream;
++    ctx.stream();
++    ctx.cublas_handle();
++    ctx.curr_stream_no = 0;
++    return true;
++}
++
++static void ggml_cuda_k31_aux_fork(ggml_backend_cuda_context & ctx) {
++    auto & aux = ctx.stream_context().strata_aux;
++    GGML_ASSERT(ctx.curr_stream_no == 0 && aux.output);
++    const auto aux_stream = ctx.stream(ctx.device, k31_shared_aux::stream);
++    if (aux.measured < aux.trace_samples) CUDA_CHECK(cudaEventRecord(aux.origin, ctx.stream()));
++    CUDA_CHECK(cudaEventRecord(aux.fork, ctx.stream()));
++    CUDA_CHECK(cudaStreamWaitEvent(aux_stream, aux.fork, 0));
++    if (aux.measured < aux.trace_samples) CUDA_CHECK(cudaEventRecord(aux.shared_start, aux_stream));
++}
++
++static void ggml_cuda_k31_aux_routed(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool replayed = false) {
++    auto & aux = ctx.stream_context().strata_aux;
++    ++aux.dispatched;
++    aux.replayed += replayed;
++    GGML_ASSERT(ctx.curr_stream_no == 0 && aux.output && ggml_nbytes(dst) <= k31_shared_aux::output_bytes);
++    const auto aux_stream = ctx.stream(ctx.device, k31_shared_aux::stream);
++    const bool timing = aux.measured < aux.trace_samples;
++    if (timing) {
++        CUDA_CHECK(cudaEventRecord(aux.shared_end, aux_stream));
++        CUDA_CHECK(cudaEventRecord(aux.routed_start, ctx.stream()));
++    }
++    CUDA_CHECK(cudaEventRecord(aux.done, aux_stream));
++    ggml_tensor copy = *dst;
++    copy.data = aux.output;
++    // Routed output can reuse a shared temporary in the sequential allocation.
++    // Publish through a private destination until the shared readers finish.
++    const bool ok = ggml_cuda_compute_forward(ctx, &copy);
++    GGML_ASSERT(ok);
++    if (timing) CUDA_CHECK(cudaEventRecord(aux.routed_end, ctx.stream()));
++    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), aux.done, 0));
++    CUDA_CHECK(cudaMemcpyAsync(dst->data, aux.output, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, ctx.stream()));
++    if (timing) {
++        CUDA_CHECK(cudaEventSynchronize(aux.shared_end));
++        CUDA_CHECK(cudaEventSynchronize(aux.routed_end));
++        float shared_beg, shared_end, routed_beg, routed_end;
++        CUDA_CHECK(cudaEventElapsedTime(&shared_beg, aux.origin, aux.shared_start));
++        CUDA_CHECK(cudaEventElapsedTime(&shared_end, aux.origin, aux.shared_end));
++        CUDA_CHECK(cudaEventElapsedTime(&routed_beg, aux.origin, aux.routed_start));
++        CUDA_CHECK(cudaEventElapsedTime(&routed_end, aux.origin, aux.routed_end));
++        const float overlap = std::max(0.0f, std::min(shared_end, routed_end) - std::max(shared_beg, routed_beg));
++        GGML_LOG_INFO("[STRATA-FFN-AUX-WINDOW] rank=%d span=%" PRIu64
++            " rows=%lld replayed=%d shared_ms=%.4f routed_ms=%.4f overlap_ms=%.4f\n",
++            ctx.device, aux.dispatched, (long long) dst->ne[1], int(replayed),
++            shared_end - shared_beg, routed_end - routed_beg, overlap);
++        ++aux.measured;
++    }
++    if (!aux.reported) {
++        GGML_LOG_INFO("[STRATA-FFN-AUX] rank=%d rows=%lld aux_stream=%d output_proxy_bytes=%zu workspace_bytes=%zu\n",
++            ctx.device, (long long) dst->ne[1], k31_shared_aux::stream, k31_shared_aux::output_bytes,
++            ctx.cublas_workspace_sizes[ctx.device]);
++        aux.reported = true;
++    }
++}
+ 
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+     bool graph_evaluated_or_captured = false;
+@@ -3603,8 +3811,76 @@
+                 stream_ctx.concurrent_events.clear();
+             }
+ 
++            static const bool k31_aux_enabled = [] {
++                const char * env = std::getenv("K31_STRATA_SHARED_FFN_AUX");
++                return env && strcmp(env, "1") == 0;
++            }();
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
++                int k31_aux_tail = -1;
++                bool k31_aux_ready = false;
++                if (k31_aux_enabled && strcmp(node->name, k31_shared_aux::begin_node) == 0) {
++                    auto & aux = stream_ctx.strata_aux;
++                    ++aux.planned;
++                    if (!should_launch_concurrent_events && cuda_ctx->curr_stream_no == 0) {
++                        k31_aux_tail = ggml_cuda_k31_aux_tail(*cuda_ctx, *cgraph, i);
++                    } else {
++                        k31_aux_tail = ggml_cuda_k31_reject(*cuda_ctx, ggml_cuda_k31_aux_reject::concurrency, node);
++                    }
++                    if (k31_aux_tail == -2) {
++                        ++aux.alias_overlap;
++                    } else if (k31_aux_tail < 0) {
++                        ++aux.unsupported;
++                    } else {
++                        k31_aux_ready = ggml_cuda_k31_aux_prepare(*cuda_ctx, use_cuda_graph);
++                        aux.no_scratch += !k31_aux_ready;
++                    }
++                }
++                if (k31_aux_ready) {
++#ifdef USE_CUDA_GRAPH
++                    if (use_cuda_graph) {
++                        ggml_cuda_graph_end_chunk(cuda_ctx, graph, n_chunks);
++                        graph->schedule.push_back({ggml_cuda_graph::exec_kind::aux_fork, 0});
++                    }
++#endif
++                    ggml_cuda_k31_aux_fork(*cuda_ctx);
++                    cuda_ctx->curr_stream_no = k31_shared_aux::stream;
++#ifdef USE_CUDA_GRAPH
++                    if (use_cuda_graph) {
++                        CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
++                    }
++#endif
++                    ggml_cgraph bounded = *cgraph;
++                    bounded.n_nodes = k31_aux_tail;
++                    for (int j = i; j < k31_aux_tail; ++j) {
++                        auto * shared = bounded.nodes[j];
++                        if (ggml_cuda_is_view_or_noop(shared)) continue;
++                        const int skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, &bounded, j);
++                        GGML_ASSERT(j + skip < k31_aux_tail);
++                        if (skip) {
++                            j += skip;
++                        } else {
++                            const bool ok = ggml_cuda_compute_forward(*cuda_ctx, shared);
++                            GGML_ASSERT(ok);
++                        }
++                    }
++#ifdef USE_CUDA_GRAPH
++                    if (use_cuda_graph) {
++                        ggml_cuda_graph_end_chunk(cuda_ctx, graph, n_chunks, ggml_cuda_graph::exec_kind::aux_chunk);
++                    }
++#endif
++                    cuda_ctx->curr_stream_no = 0;
++                    ggml_cuda_k31_aux_routed(*cuda_ctx, cgraph->nodes[k31_aux_tail]);
++                    i = prev_i = k31_aux_tail;
++#ifdef USE_CUDA_GRAPH
++                    if (use_cuda_graph) {
++                        graph->schedule.push_back({ggml_cuda_graph::exec_kind::aux_strata, (size_t) i});
++                        CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
++                        chunk_end = chunk_size > 0 ? (i + 1 + chunk_size) : 0;
++                    }
++#endif
++                    continue;
++                }
+ #ifdef USE_CUDA_GRAPH
+                 // fused nodes are skipped together, so a cut never splits a fusion
+                 // a concurrent region must join before its capture can end
+@@ -3692,7 +3968,7 @@
+                         GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                     }
+                     GGML_ASSERT(ok);
+-                    graph->schedule.push_back({ true, (size_t) i });
++                    graph->schedule.push_back({ggml_cuda_graph::exec_kind::strata, (size_t) i});
+                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                     chunk_end = chunk_size > 0 ? (i + 1 + chunk_size) : 0;
+                     continue;
+@@ -3735,15 +4011,32 @@
+     if (use_cuda_graph && !cuda_graph_update_required) {
+         g_k31_cuda_graph_replays.fetch_add(1, std::memory_order_relaxed);
+         // Replay captured CUDA graph chunks interleaved in exact topological order with Strata custom ops!
++        using kind = ggml_cuda_graph::exec_kind;
+         for (const auto & step : graph->schedule) {
+-            if (!step.is_custom_op) {
+-                CUDA_CHECK(cudaGraphLaunch(graph->instances[step.index], cuda_ctx->stream()));
+-            } else {
+-                GGML_ASSERT(step.index < (size_t) cgraph->n_nodes);
+-                ggml_tensor * cnode = cgraph->nodes[step.index];
+-                GGML_ASSERT(is_k31_strata_cuda_op(cnode));
+-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, cnode);
+-                GGML_ASSERT(ok);
++            switch (step.kind) {
++                case kind::chunk:
++                    CUDA_CHECK(cudaGraphLaunch(graph->instances[step.index], cuda_ctx->stream()));
++                    break;
++                case kind::aux_fork:
++                    ggml_cuda_k31_aux_fork(*cuda_ctx);
++                    break;
++                case kind::aux_chunk:
++                    CUDA_CHECK(cudaGraphLaunch(graph->instances[step.index],
++                        cuda_ctx->stream(cuda_ctx->device, k31_shared_aux::stream)));
++                    break;
++                case kind::strata:
++                case kind::aux_strata: {
++                    GGML_ASSERT(step.index < (size_t) cgraph->n_nodes);
++                    ggml_tensor * cnode = cgraph->nodes[step.index];
++                    GGML_ASSERT(is_k31_strata_cuda_op(cnode));
++                    if (step.kind == kind::aux_strata) {
++                        ggml_cuda_k31_aux_routed(*cuda_ctx, cnode, true);
++                    } else {
++                        const bool ok = ggml_cuda_compute_forward(*cuda_ctx, cnode);
++                        GGML_ASSERT(ok);
++                    }
++                    break;
++                }
+             }
+         }
+ #else
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -3,8 +3,10 @@
+ // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
+ 
+ #include "common.cuh"
++#include "k31-shared-aux.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -48,9 +50,10 @@
+     }
+     // the ggml graph is captured as a series of CUDA graphs interleaved with optional non-capturable custom ops
+     std::vector<ggml_cuda_graph_instance> instances;
++    enum class exec_kind { chunk, strata, aux_fork, aux_chunk, aux_strata };
+     struct exec_step {
+-        bool   is_custom_op = false;
+-        size_t index        = 0;
++        exec_kind kind;
++        size_t index;
+     };
+     std::vector<exec_step> schedule;
+     size_t num_nodes = 0;
+@@ -217,7 +220,45 @@
+     }
+ };
+ 
++enum class ggml_cuda_k31_aux_reject {
++    begin_op,
++    shared_node,
++    shared_destination,
++    shared_source,
++    end_marker,
++    adjacency,
++    routed_geometry,
++    routed_destination,
++    routed_input,
++    alias,
++    concurrency,
++    count,
++};
++
++struct ggml_cuda_k31_aux {
++    cudaEvent_t fork = nullptr;
++    cudaEvent_t done = nullptr;
++    void * output = nullptr;
++    cudaEvent_t origin = nullptr;
++    cudaEvent_t shared_start = nullptr;
++    cudaEvent_t shared_end = nullptr;
++    cudaEvent_t routed_start = nullptr;
++    cudaEvent_t routed_end = nullptr;
++    unsigned trace_samples = 0;
++    unsigned measured = 0;
++    uint64_t planned = 0;
++    uint64_t unsupported = 0;
++    uint64_t alias_overlap = 0;
++    uint64_t no_scratch = 0;
++    uint64_t dispatched = 0;
++    uint64_t replayed = 0;
++    std::array<uint64_t, size_t(ggml_cuda_k31_aux_reject::count)> rejection_counts{};
++    bool reported = false;
++    bool budget_warning = false;
++};
++
+ struct ggml_cuda_stream_context {
++    ggml_cuda_k31_aux strata_aux;
+     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
+ 
+     void reset() {
+diff --git a/ggml/src/ggml-cuda/k31-shared-aux.hpp b/ggml/src/ggml-cuda/k31-shared-aux.hpp
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/k31-shared-aux.hpp
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace k31_shared_aux {
++
++constexpr int stream = 1;
++constexpr int max_rows = 8;
++constexpr int latent_width = 3584;
++constexpr size_t output_bytes = max_rows * latent_width * sizeof(float);
++constexpr char begin_node[] = "k31_shexp_aux_begin";
++constexpr char end_prefix[] = "ffn_shexp-";
++static_assert(output_bytes == 114688);
++
++struct span {
++    uintptr_t first = 0;
++    uintptr_t last = 0;
++
++    constexpr explicit operator bool() const { return first != 0 && first < last; }
++};
++
++constexpr span checked_span(uintptr_t first, size_t bytes) {
++    if (!first || !bytes || bytes > std::numeric_limits<uintptr_t>::max() - first) return {};
++    return {first, first + bytes};
++}
++
++constexpr bool overlaps(span a, span b) {
++    return a && b && a.first < b.last && b.first < a.last;
++}
++
++} // namespace k31_shared_aux
+diff --git a/src/models/kimi-k31.cpp b/src/models/kimi-k31.cpp
+--- a/src/models/kimi-k31.cpp
++++ b/src/models/kimi-k31.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <dlfcn.h>
+ #include <memory>
+ #include <mutex>
+@@ -795,15 +796,27 @@
+         ggml_build_forward_expand(gf, logits_seq);
+     }
+ 
+-    // Explicitly expand shared expert BEFORE custom routed MoE op so ggml_backend_sched fuses shexp into the pre-MoE GPU subgraph!
++    // Keep the original order for allocation and split scheduling. The CUDA
++    // scheduler can move this exact span after checking its physical aliases.
+     ggml_tensor * sh_early = nullptr;
++    ggml_tensor * aux_first = nullptr;
+     if (layer.ffn_gate_shexp) {
+         ggml_tensor * g = build_lora_mm(layer.ffn_gate_shexp, identity);
+         ggml_tensor * u = build_lora_mm(layer.ffn_up_shexp,   identity);
+         sh_early = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+         sh_early = build_lora_mm(layer.ffn_down_shexp, sh_early);
+         cb(sh_early, "ffn_shexp", il);
++        const int sh_first = ggml_graph_n_nodes(gf);
+         ggml_build_forward_expand(gf, sh_early);
++        static const bool aux_shared = [] {
++            const char * env = std::getenv("K31_STRATA_SHARED_FFN_AUX");
++            return env && std::strcmp(env, "1") == 0;
++        }();
++        if (aux_shared && use_strata_this_layer && model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
++                !ubatch.prompt_phase && ubatch.n_seqs == 1 && routed_in->ne[1] <= 8 &&
++                loras->empty() && sh_first + 1 < ggml_graph_n_nodes(gf)) {
++            aux_first = ggml_graph_node(gf, sh_first);
++        }
+     }
+ 
+     if (use_strata_this_layer) {
+@@ -828,6 +841,15 @@
+         }();
+         const bool probe_this_layer = route_probe && ((il >= 8 && il <= 11) || (il >= 44 && il <= 47) || (il >= 80 && il <= 83));
+         moe_out = ggml_map_custom3(ctx0, routed_in, logits_seq, probe_this_layer ? identity : nullptr, strata.custom_op, 1, &a);
++        if (aux_first && !probe_this_layer && ggml_graph_node(gf, -1) == sh_early) {
++            const int n = ggml_graph_n_nodes(gf);
++            // Both routed inputs were already expanded. Append the routed op
++            // before the next layer can expand independent residual scoring.
++            ggml_build_forward_expand(gf, moe_out);
++            if (ggml_graph_n_nodes(gf) == n + 1 && ggml_graph_node(gf, n) == moe_out) {
++                ggml_set_name(aux_first, "k31_shexp_aux_begin");
++            }
++        }
+     } else {
+         moe_out = build_moe_ffn(routed_in,
+             nullptr, // gate_inp unused: the logits above are passed instead

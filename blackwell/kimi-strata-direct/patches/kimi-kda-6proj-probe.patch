@@ -1,0 +1,840 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d434736..167f7f4 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -78,6 +78,7 @@
+ #include <array>
+ #include <atomic>
+ #include <charconv>
++#include <chrono>
+ #include <cinttypes>
+ #include <condition_variable>
+ #include <cstddef>
+@@ -1088,10 +1089,214 @@ static std::mutex ggml_cuda_lock;
+ static std::condition_variable ggml_cuda_lock_cv;
+ static std::atomic<int> ggml_cuda_lock_counter;
+ 
++static const k31_kda_6proj_probe::Config & ggml_cuda_kda_6proj_probe_config() {
++    static const k31_kda_6proj_probe::Config cfg = [] {
++        const char * env_enable  = std::getenv("K31_KDA_6PROJ_PROBE");
++        const char * env_samples = std::getenv("K31_KDA_6PROJ_PROBE_SAMPLES");
++        const char * env_warmup  = std::getenv("K31_KDA_6PROJ_PROBE_WARMUP");
++        const auto parsed = k31_kda_6proj_probe::parse_config(env_enable, env_samples, env_warmup);
++        if (parsed.invalid) {
++            GGML_LOG_WARN("[K31-KDA-6PROJ-PROBE] invalid environment setting (enable=%s samples=%s warmup=%s); failing closed OFF\n",
++                env_enable ? env_enable : "<unset>",
++                env_samples ? env_samples : "<unset>",
++                env_warmup ? env_warmup : "<unset>");
++        }
++        return parsed;
++    }();
++    return cfg;
++}
++
++static double ggml_cuda_kda_6proj_ref_bw_gbps(int device) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    int mem_clk_khz    = 0;
++    int bus_width_bits = 0;
++    const int phys_dev = ggml_cuda_get_physical_device(device);
++    if (cudaDeviceGetAttribute(&mem_clk_khz, cudaDevAttrMemoryClockRate, phys_dev) == cudaSuccess &&
++        cudaDeviceGetAttribute(&bus_width_bits, cudaDevAttrGlobalMemoryBusWidth, phys_dev) == cudaSuccess &&
++        mem_clk_khz > 0 && bus_width_bits > 0) {
++        return 2.0 * double(mem_clk_khz) * (double(bus_width_bits) / 8.0) / 1e6;
++    }
++#else
++    GGML_UNUSED(device);
++#endif
++    return 0.0;
++}
++
++static bool ggml_cuda_kda_6proj_match_node(const ggml_tensor * node, int & layer, k31_kda_6proj_probe::Site & site) {
++    if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) {
++        return false;
++    }
++    const ggml_tensor * src0 = node->src[0];
++    if (src0->type != GGML_TYPE_Q4_K || src0->ne[2] != 1 || src0->ne[3] != 1) {
++        return false;
++    }
++    return k31_kda_6proj_probe::match_weight_name(src0->name, layer, site);
++}
++
++static k31_kda_6proj_probe::KernelKind ggml_cuda_kda_6proj_classify_kernel(
++        const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
++    using k31_kda_6proj_probe::KernelKind;
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    const bool bad_padding_clear = src0->buffer &&
++        ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++        ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
++    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
++        return KernelKind::cublas;
++    }
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
++    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1])) {
++        return KernelKind::mmvq;
++    }
++    if (use_mmq_few) {
++        return KernelKind::mmq_few;
++    }
++    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts =*/ 0)) {
++        return KernelKind::mmq;
++    }
++    return KernelKind::cublas;
++}
++
++static size_t ggml_cuda_kda_6proj_count_nodes(const ggml_cgraph * cgraph) {
++    size_t count = 0;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        int layer = -1;
++        k31_kda_6proj_probe::Site site = k31_kda_6proj_probe::Site::none;
++        if (ggml_cuda_kda_6proj_match_node(node, layer, site)) {
++            ++count;
++        }
++    }
++    return count;
++}
++
++static void ggml_cuda_kda_6proj_ensure_events(std::vector<ggml_cuda_kda_probe_event_pair> & pool, size_t needed) {
++    while (pool.size() < needed) {
++        ggml_cuda_kda_probe_event_pair pair{};
++        CUDA_CHECK(cudaEventCreate(&pair.start));
++        CUDA_CHECK(cudaEventCreate(&pair.stop));
++        pool.push_back(pair);
++    }
++}
++
++static void ggml_cuda_kda_6proj_emit_summary(int device, ggml_cuda_kda_6proj_probe_state & state) {
++    if (state.summary_logged || state.acc.sampled_passes == 0) {
++        return;
++    }
++    state.summary_logged = true;
++    const auto & acc = state.acc;
++    const double ref_bw_gbps = ggml_cuda_kda_6proj_ref_bw_gbps(device);
++    const double graph_host_mean = acc.sampled_passes > 0 ? acc.graph_host_us_sum / double(acc.sampled_passes) : 0.0;
++    GGML_LOG_INFO("[K31-KDA-6PROJ-PROBE-SUMMARY] rank=%d seen_passes=%" PRIu64 " sampled_passes=%" PRIu64
++        " replayed_passes=%" PRIu64 " graph_host_mean_us=%.3f ref_bw_gbps=%.2f\n",
++        device, acc.seen_passes, acc.sampled_passes, acc.replayed_passes, graph_host_mean, ref_bw_gbps);
++
++    for (int w = 0; w < k31_kda_6proj_probe::k_num_widths; ++w) {
++        const auto wb = k31_kda_6proj_probe::WidthBucket(w);
++        const char * wlabel = k31_kda_6proj_probe::width_label(wb);
++        for (int s = 0; s < k31_kda_6proj_probe::k_num_sites; ++s) {
++            const auto & st = acc.sites[w][s];
++            if (st.calls == 0) {
++                continue;
++            }
++            const double gpu_mean = st.gpu_us_sum / double(st.calls);
++            const double host_mean = st.host_calls > 0 ? st.host_us_sum / double(st.host_calls) : 0.0;
++            const double achieved_gbps = st.gpu_us_sum > 0.0 ? double(st.weight_bytes_sum) / (st.gpu_us_sum * 1e3) : 0.0;
++            GGML_LOG_INFO("[K31-KDA-6PROJ-PROBE-SITE] rank=%d width=%s site=%s calls=%" PRIu64 " replayed=%" PRIu64
++                " gpu_mean_us=%.3f gpu_min_us=%.3f gpu_max_us=%.3f host_mean_us=%.3f weight_bytes_per_call=%" PRIu64
++                " achieved_gbps=%.2f kernels=mmvq:%" PRIu64 ",mmq_few:%" PRIu64 ",mmq:%" PRIu64 ",cublas:%" PRIu64 ",other:%" PRIu64
++                " shape_mismatch=%" PRIu64 "\n",
++                device, wlabel, k31_kda_6proj_probe::site_name(k31_kda_6proj_probe::Site(s)),
++                st.calls, st.replayed_calls, gpu_mean, st.gpu_us_min, st.gpu_us_max, host_mean,
++                st.weight_bytes_sum / st.calls, achieved_gbps,
++                st.kernel_counts[0], st.kernel_counts[1], st.kernel_counts[2], st.kernel_counts[3], st.kernel_counts[4],
++                st.shape_mismatch);
++        }
++        const auto & lw = acc.layers[w];
++        if (lw.complete_layers > 0) {
++            const double mean_us = lw.gpu_us_sum / double(lw.complete_layers);
++            const uint64_t bytes_per_layer = lw.weight_bytes_sum / lw.complete_layers;
++            const auto verdict = k31_kda_6proj_probe::evaluate_layer_headroom(mean_us, bytes_per_layer, ref_bw_gbps);
++            GGML_LOG_INFO("[K31-KDA-6PROJ-PROBE-LAYER] rank=%d width=%s complete_layers=%" PRIu64 " same_input_layers=%" PRIu64
++                " mean_6site_gpu_us=%.3f min_6site_gpu_us=%.3f max_6site_gpu_us=%.3f weight_bytes_per_layer=%" PRIu64
++                " achieved_gbps=%.2f ref_one_pass_us=%.3f headroom_us=%.3f gate_us=%.2f gate_verdict=%s\n",
++                device, wlabel, lw.complete_layers, lw.same_input_layers,
++                mean_us, lw.gpu_us_min, lw.gpu_us_max, bytes_per_layer,
++                verdict.achieved_gbps, verdict.ref_one_pass_us, verdict.headroom_us,
++                k31_kda_6proj_probe::k_headroom_gate_us_per_layer,
++                verdict.clears_gate ? "HEADROOM_ABOVE_GATE" : "BELOW_GATE");
++        }
++    }
++}
++
++static void ggml_cuda_kda_6proj_collect_pass(
++        ggml_backend_cuda_context & ctx,
++        const std::vector<ggml_cuda_kda_probe_event_pair> & events,
++        const std::vector<ggml_cuda_kda_probe_record> & records,
++        bool replayed,
++        double graph_host_us) {
++    const auto & cfg = ggml_cuda_kda_6proj_probe_config();
++    if (!cfg.enabled || records.empty()) {
++        return;
++    }
++    auto & state = ctx.stream_context().kda_6proj_probe;
++    ++state.acc.seen_passes;
++    if (state.acc.seen_passes <= cfg.warmup || state.acc.sampled_passes >= cfg.samples) {
++        return;
++    }
++    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++    std::vector<k31_kda_6proj_probe::Observation> obs;
++    obs.reserve(records.size());
++    for (const auto & rec : records) {
++        if (rec.event_slot >= events.size()) {
++            continue;
++        }
++        float elapsed_ms = 0.0f;
++        CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, events[rec.event_slot].start, events[rec.event_slot].stop));
++        k31_kda_6proj_probe::Observation o{};
++        o.layer        = rec.layer;
++        o.site         = rec.site;
++        o.width_bucket = rec.width_bucket;
++        o.width        = rec.width;
++        o.k_dim        = rec.k_dim;
++        o.n_rows       = rec.n_rows;
++        o.weight_bytes = rec.weight_bytes;
++        o.src1_ptr     = rec.src1_ptr;
++        o.kernel       = rec.kernel;
++        o.replayed     = replayed;
++        o.gpu_us       = double(elapsed_ms) * 1000.0;
++        o.host_us      = replayed ? 0.0 : rec.host_us;
++        o.has_host_us  = !replayed && rec.has_host_us;
++        obs.push_back(o);
++    }
++    state.acc.record_pass(obs.data(), obs.size(), replayed, graph_host_us);
++    if (state.acc.sampled_passes >= cfg.samples) {
++        ggml_cuda_kda_6proj_emit_summary(ctx.device, state);
++    }
++}
++
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+ 
++    if (ggml_cuda_kda_6proj_probe_config().enabled) {
++        auto & kda_probe = stream_context().kda_6proj_probe;
++        ggml_cuda_kda_6proj_emit_summary(device, kda_probe);
++        if (!kda_probe.eager_events.empty()) {
++            ggml_cuda_set_device(device);
++            for (const auto & pair : kda_probe.eager_events) {
++                if (pair.start != nullptr) {
++                    CUDA_CHECK(cudaEventDestroy(pair.start));
++                }
++                if (pair.stop != nullptr) {
++                    CUDA_CHECK(cudaEventDestroy(pair.stop));
++                }
++            }
++            kda_probe.eager_events.clear();
++        }
++    }
++
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
+@@ -3504,11 +3709,42 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
+     bool                         should_launch_concurrent_events = false;
+ 
++    const auto & kda_probe_cfg = ggml_cuda_kda_6proj_probe_config();
++    const bool   kda_probe_on  = kda_probe_cfg.enabled;
++    std::chrono::steady_clock::time_point kda_probe_graph_t0{};
++    bool kda_probe_eager_active = false;
++    if (kda_probe_on) {
++        auto & kda_probe = stream_ctx.kda_6proj_probe;
++        if (!kda_probe.config_logged) {
++            GGML_LOG_INFO("[K31-KDA-6PROJ-PROBE-CONFIG] rank=%d enabled=1 warmup=%u samples=%u\n",
++                cuda_ctx->device, kda_probe_cfg.warmup, kda_probe_cfg.samples);
++            kda_probe.config_logged = true;
++        }
++        kda_probe_graph_t0 = std::chrono::steady_clock::now();
++        if (!use_cuda_graph) {
++            kda_probe.eager_records.clear();
++            if (kda_probe.acc.sampled_passes < kda_probe_cfg.samples) {
++                const size_t n_matched = ggml_cuda_kda_6proj_count_nodes(cgraph);
++                if (n_matched > 0) {
++                    if (kda_probe.acc.seen_passes < kda_probe_cfg.warmup) {
++                        ++kda_probe.acc.seen_passes;
++                    } else {
++                        ggml_cuda_kda_6proj_ensure_events(kda_probe.eager_events, n_matched);
++                        kda_probe_eager_active = true;
++                    }
++                }
++            }
++        }
++    }
++
+ #ifdef USE_CUDA_GRAPH
+     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
+     const int         chunk_size = ggml_cuda_graph_chunk_size();
+     int               chunk_end  = chunk_size;
+     size_t            n_chunks   = 0;
++    if (kda_probe_on && use_cuda_graph && cuda_graph_update_required) {
++        graph->kda_probe_records.clear();
++    }
+ #endif // USE_CUDA_GRAPH
+ 
+     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
+@@ -3699,7 +3935,71 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 }
+ #endif // USE_CUDA_GRAPH
+ 
+-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                bool ok = false;
++                if (kda_probe_on) {
++                    int kda_layer = -1;
++                    k31_kda_6proj_probe::Site kda_site = k31_kda_6proj_probe::Site::none;
++                    if (ggml_cuda_kda_6proj_match_node(node, kda_layer, kda_site)) {
++                        const bool capturing = use_cuda_graph && cuda_graph_update_required;
++                        std::vector<ggml_cuda_kda_probe_event_pair> * ev_pool = nullptr;
++                        std::vector<ggml_cuda_kda_probe_record> *     rec_vec = nullptr;
++#ifdef USE_CUDA_GRAPH
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
++                        if (capturing && graph != nullptr) {
++                            ev_pool = &graph->kda_probe_events;
++                            rec_vec = &graph->kda_probe_records;
++                        }
++#endif
++#endif
++                        if (!use_cuda_graph && kda_probe_eager_active) {
++                            ev_pool = &stream_ctx.kda_6proj_probe.eager_events;
++                            rec_vec = &stream_ctx.kda_6proj_probe.eager_records;
++                        }
++                        if (ev_pool && rec_vec && rec_vec->size() < ev_pool->size()) {
++                            const size_t slot = rec_vec->size();
++                            const auto & pair = (*ev_pool)[slot];
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
++                            if (capturing) {
++                                CUDA_CHECK(cudaEventRecordWithFlags(pair.start, cuda_ctx->stream(), cudaEventRecordExternal));
++                            } else
++#endif
++                            {
++                                CUDA_CHECK(cudaEventRecord(pair.start, cuda_ctx->stream()));
++                            }
++                            const auto op_t0 = std::chrono::steady_clock::now();
++                            ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                            const auto op_t1 = std::chrono::steady_clock::now();
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
++                            if (capturing) {
++                                CUDA_CHECK(cudaEventRecordWithFlags(pair.stop, cuda_ctx->stream(), cudaEventRecordExternal));
++                            } else
++#endif
++                            {
++                                CUDA_CHECK(cudaEventRecord(pair.stop, cuda_ctx->stream()));
++                            }
++                            ggml_cuda_kda_probe_record rec{};
++                            rec.layer        = kda_layer;
++                            rec.site         = kda_site;
++                            rec.width        = node->src[1]->ne[1];
++                            rec.width_bucket = k31_kda_6proj_probe::classify_width(rec.width);
++                            rec.k_dim        = node->src[0]->ne[0];
++                            rec.n_rows       = node->src[0]->ne[1];
++                            rec.weight_bytes = uint64_t(ggml_nbytes(node->src[0]));
++                            rec.src1_ptr     = reinterpret_cast<uintptr_t>(node->src[1]->data);
++                            rec.kernel       = ggml_cuda_kda_6proj_classify_kernel(*cuda_ctx, node);
++                            rec.event_slot   = slot;
++                            rec.host_us      = std::chrono::duration<double, std::micro>(op_t1 - op_t0).count();
++                            rec.has_host_us  = true;
++                            rec_vec->push_back(rec);
++                        } else {
++                            ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                        }
++                    } else {
++                        ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                    }
++                } else {
++                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                }
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+@@ -3751,6 +4051,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+         graph_evaluated_or_captured = true;
+ #endif  // USE_CUDA_GRAPH
+     }
++
++    if (kda_probe_on) {
++        const auto kda_probe_graph_t1 = std::chrono::steady_clock::now();
++        const double graph_host_us = std::chrono::duration<double, std::micro>(kda_probe_graph_t1 - kda_probe_graph_t0).count();
++#ifdef USE_CUDA_GRAPH
++        if (use_cuda_graph && graph != nullptr) {
++            const bool replayed = !cuda_graph_update_required;
++            ggml_cuda_kda_6proj_collect_pass(*cuda_ctx, graph->kda_probe_events, graph->kda_probe_records, replayed, graph_host_us);
++        } else
++#endif
++        if (kda_probe_eager_active) {
++            auto & kda_probe = stream_ctx.kda_6proj_probe;
++            ggml_cuda_kda_6proj_collect_pass(*cuda_ctx, kda_probe.eager_events, kda_probe.eager_records, false, graph_host_us);
++        }
++    }
+ }
+ 
+ #ifdef USE_CUDA_GRAPH
+@@ -3821,6 +4136,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ #endif // USE_CUDA_GRAPH
+ 
+     if (use_cuda_graph && cuda_graph_update_required) {
++#ifdef USE_CUDA_GRAPH
++        if (ggml_cuda_kda_6proj_probe_config().enabled && graph != nullptr) {
++            const size_t n_matched = ggml_cuda_kda_6proj_count_nodes(cgraph);
++            if (n_matched > 0) {
++                ggml_cuda_kda_6proj_ensure_events(graph->kda_probe_events, n_matched);
++            }
++        }
++#endif
+         // Start CUDA graph capture
+         {
+             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index a4e8d73..042515a 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -3,12 +3,41 @@
+ // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
+ 
+ #include "common.cuh"
++#include "k31-kda-6proj-probe.hpp"
+ 
+ #include <algorithm>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
++struct ggml_cuda_kda_probe_event_pair {
++    cudaEvent_t start = nullptr;
++    cudaEvent_t stop  = nullptr;
++};
++
++struct ggml_cuda_kda_probe_record {
++    int                             layer        = -1;
++    k31_kda_6proj_probe::Site       site         = k31_kda_6proj_probe::Site::none;
++    k31_kda_6proj_probe::WidthBucket width_bucket = k31_kda_6proj_probe::WidthBucket::other;
++    int64_t                         width        = 0;
++    int64_t                         k_dim        = 0;
++    int64_t                         n_rows       = 0;
++    uint64_t                        weight_bytes = 0;
++    uintptr_t                       src1_ptr     = 0;
++    k31_kda_6proj_probe::KernelKind kernel       = k31_kda_6proj_probe::KernelKind::other;
++    size_t                          event_slot   = 0;
++    double                          host_us      = 0.0;
++    bool                            has_host_us  = false;
++};
++
++struct ggml_cuda_kda_6proj_probe_state {
++    std::vector<ggml_cuda_kda_probe_event_pair> eager_events;
++    std::vector<ggml_cuda_kda_probe_record>     eager_records;
++    k31_kda_6proj_probe::Accumulator            acc;
++    bool                                        config_logged  = false;
++    bool                                        summary_logged = false;
++};
++
+ #ifdef USE_CUDA_GRAPH
+ // cudaGraphExecUpdate keeps stale kernel cluster dims (cuBLAS sm90), re-instantiate when they change
+ // TODO: add a test, fails on H100 (driver 590.48.01, CUDA runtime 12.9.79, cuBLAS 12.9.1.4) for F16 MUL_MAT with
+@@ -45,9 +74,19 @@ struct ggml_cuda_graph {
+         for (cudaGraphExec_t instance : instances) {
+             CUDA_CHECK(cudaGraphExecDestroy(instance));
+         }
++        for (const auto & pair : kda_probe_events) {
++            if (pair.start != nullptr) {
++                CUDA_CHECK(cudaEventDestroy(pair.start));
++            }
++            if (pair.stop != nullptr) {
++                CUDA_CHECK(cudaEventDestroy(pair.stop));
++            }
++        }
+     }
+     // the ggml graph is captured as a series of CUDA graphs interleaved with optional non-capturable custom ops
+     std::vector<ggml_cuda_graph_instance> instances;
++    std::vector<ggml_cuda_kda_probe_event_pair> kda_probe_events;
++    std::vector<ggml_cuda_kda_probe_record>     kda_probe_records;
+     struct exec_step {
+         bool   is_custom_op = false;
+         size_t index        = 0;
+@@ -218,6 +257,7 @@ struct ggml_cuda_concurrent_event {
+ };
+ 
+ struct ggml_cuda_stream_context {
++    ggml_cuda_kda_6proj_probe_state kda_6proj_probe;
+     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
+ 
+     void reset() {
+diff --git a/ggml/src/ggml-cuda/k31-kda-6proj-probe.hpp b/ggml/src/ggml-cuda/k31-kda-6proj-probe.hpp
+new file mode 100644
+index 0000000..9683a58
+--- /dev/null
++++ b/ggml/src/ggml-cuda/k31-kda-6proj-probe.hpp
+@@ -0,0 +1,380 @@
++#pragma once
++
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++
++namespace k31_kda_6proj_probe {
++
++constexpr int      k_num_sites   = 6;
++constexpr int      k_num_widths  = 5;  // W in {1, 3, 5, 7} plus "other"
++constexpr int      k_num_kernels = 5;  // mmvq, mmq_few, mmq, cublas, other
++constexpr int      k_max_layers  = 256;
++
++// Kimi-K3.1 616-expert KDA 6-projection Q4_K geometry (review/quality-kimi-dense).
++constexpr int64_t  k_expected_k               = 7168;
++constexpr int64_t  k_expected_rows[k_num_sites] = { 12288, 12288, 12288, 128, 96, 12288 };
++constexpr uint64_t k_q4k_block_elems          = 256;
++constexpr uint64_t k_q4k_block_bytes          = 144;
++constexpr uint64_t k_expected_layer_rows      = 49376;
++constexpr uint64_t k_expected_layer_bytes     = (k_expected_layer_rows * uint64_t(k_expected_k) / k_q4k_block_elems) * k_q4k_block_bytes;
++constexpr uint64_t k_kda_layers_total         = 69;
++constexpr uint64_t k_expected_total_bytes     = k_expected_layer_bytes * k_kda_layers_total;
++constexpr uint64_t k_non_shared_dense_bytes   = 30834808832ull;
++
++// Stage K3b decision gate: 3.856 ms / 69 KDA layers = 55.89 us/layer to bridge 20 decoder tok/s.
++constexpr double   k_headroom_gate_us_per_layer = 55.89;
++constexpr double   k_ref_bw_3090ti_gbps         = 1008.0;
++constexpr double   k_ref_bw_3090_gbps           = 936.0;
++constexpr double   k_peak_bw_fraction_cutoff    = 0.7856;
++
++constexpr uint32_t k_default_samples = 64;
++constexpr uint32_t k_max_samples     = 4096;
++constexpr uint32_t k_default_warmup  = 8;
++constexpr uint32_t k_max_warmup      = 4096;
++
++static_assert(k_expected_layer_rows == 12288 + 12288 + 12288 + 128 + 96 + 12288);
++static_assert(k_expected_layer_bytes == 199084032ull);
++static_assert(k_expected_total_bytes == 13736798208ull);
++
++enum class Site : uint8_t {
++    attn_q   = 0,
++    attn_k   = 1,
++    attn_v   = 2,
++    ssm_f_a  = 3,
++    ssm_beta = 4,
++    ssm_g    = 5,
++    none     = 255,
++};
++
++enum class WidthBucket : uint8_t {
++    w1    = 0,
++    w3    = 1,
++    w5    = 2,
++    w7    = 3,
++    other = 4,
++};
++
++enum class KernelKind : uint8_t {
++    mmvq    = 0,
++    mmq_few = 1,
++    mmq     = 2,
++    cublas  = 3,
++    other   = 4,
++};
++
++inline const char * site_name(Site site) {
++    switch (site) {
++        case Site::attn_q:   return "attn_q";
++        case Site::attn_k:   return "attn_k";
++        case Site::attn_v:   return "attn_v";
++        case Site::ssm_f_a:  return "ssm_f_a";
++        case Site::ssm_beta: return "ssm_beta";
++        case Site::ssm_g:    return "ssm_g";
++        default:             return "none";
++    }
++}
++
++inline WidthBucket classify_width(int64_t width) {
++    switch (width) {
++        case 1:  return WidthBucket::w1;
++        case 3:  return WidthBucket::w3;
++        case 5:  return WidthBucket::w5;
++        case 7:  return WidthBucket::w7;
++        default: return WidthBucket::other;
++    }
++}
++
++inline const char * width_label(WidthBucket bucket) {
++    switch (bucket) {
++        case WidthBucket::w1: return "1";
++        case WidthBucket::w3: return "3";
++        case WidthBucket::w5: return "5";
++        case WidthBucket::w7: return "7";
++        default:              return "other";
++    }
++}
++
++inline const char * kernel_name(KernelKind kind) {
++    switch (kind) {
++        case KernelKind::mmvq:    return "mmvq";
++        case KernelKind::mmq_few: return "mmq_few";
++        case KernelKind::mmq:     return "mmq";
++        case KernelKind::cublas:  return "cublas";
++        default:                  return "other";
++    }
++}
++
++// Strict unsigned ASCII decimal parser: no whitespace, signs, hex prefixes, or leading zeros on multi-digit inputs.
++inline bool parse_strict_decimal_u64(const char * s, uint64_t & out) {
++    if (!s || s[0] == '\0') {
++        return false;
++    }
++    if (s[0] == '0' && s[1] != '\0') {
++        return false;
++    }
++    uint64_t value = 0;
++    for (const char * p = s; *p != '\0'; ++p) {
++        if (*p < '0' || *p > '9') {
++            return false;
++        }
++        const uint64_t digit = uint64_t(*p - '0');
++        if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10ull) {
++            return false;
++        }
++        value = value * 10ull + digit;
++    }
++    out = value;
++    return true;
++}
++
++struct Config {
++    bool     enabled = false;
++    bool     invalid = false;
++    uint32_t samples = k_default_samples;
++    uint32_t warmup  = k_default_warmup;
++};
++
++inline Config parse_config(const char * probe_env, const char * samples_env, const char * warmup_env) {
++    Config cfg{};
++    if (!probe_env) {
++        return cfg;
++    }
++    uint64_t flag = 0;
++    if (!parse_strict_decimal_u64(probe_env, flag) || flag > 1ull) {
++        cfg.invalid = true;
++        return cfg;
++    }
++    if (flag == 0ull) {
++        return cfg;
++    }
++    if (samples_env) {
++        uint64_t samples = 0;
++        if (!parse_strict_decimal_u64(samples_env, samples) || samples < 1ull || samples > k_max_samples) {
++            cfg.invalid = true;
++            return cfg;
++        }
++        cfg.samples = uint32_t(samples);
++    }
++    if (warmup_env) {
++        uint64_t warmup = 0;
++        if (!parse_strict_decimal_u64(warmup_env, warmup) || warmup > k_max_warmup) {
++            cfg.invalid = true;
++            return cfg;
++        }
++        cfg.warmup = uint32_t(warmup);
++    }
++    cfg.enabled = true;
++    return cfg;
++}
++
++// Matches exact KDA 6-projection tensor weight names: blk.<il>.{attn_q,attn_k,attn_v,ssm_f_a,ssm_beta,ssm_g}.weight.
++inline bool match_weight_name(const char * name, int & layer_out, Site & site_out) {
++    if (!name || std::strncmp(name, "blk.", 4) != 0) {
++        return false;
++    }
++    const char * p = name + 4;
++    if (*p < '0' || *p > '9') {
++        return false;
++    }
++    if (*p == '0' && p[1] != '.') {
++        return false;
++    }
++    int layer = 0;
++    while (*p >= '0' && *p <= '9') {
++        layer = layer * 10 + (*p - '0');
++        if (layer >= k_max_layers) {
++            return false;
++        }
++        ++p;
++    }
++    if (*p != '.') {
++        return false;
++    }
++    ++p;
++
++    Site site = Site::none;
++    if      (std::strcmp(p, "attn_q.weight")   == 0) site = Site::attn_q;
++    else if (std::strcmp(p, "attn_k.weight")   == 0) site = Site::attn_k;
++    else if (std::strcmp(p, "attn_v.weight")   == 0) site = Site::attn_v;
++    else if (std::strcmp(p, "ssm_f_a.weight")  == 0) site = Site::ssm_f_a;
++    else if (std::strcmp(p, "ssm_beta.weight") == 0) site = Site::ssm_beta;
++    else if (std::strcmp(p, "ssm_g.weight")    == 0) site = Site::ssm_g;
++    else return false;
++
++    layer_out = layer;
++    site_out  = site;
++    return true;
++}
++
++struct HeadroomVerdict {
++    double ref_one_pass_us      = 0.0;
++    double measured_mean_us     = 0.0;
++    double headroom_us          = 0.0;
++    double achieved_gbps        = 0.0;
++    double achieved_bw_fraction = 0.0;
++    bool   clears_gate          = false;
++};
++
++inline HeadroomVerdict evaluate_layer_headroom(double mean_6site_gpu_us, uint64_t layer_weight_bytes, double ref_bw_gbps) {
++    HeadroomVerdict v{};
++    v.measured_mean_us = mean_6site_gpu_us;
++    if (!std::isfinite(mean_6site_gpu_us) || mean_6site_gpu_us <= 0.0 ||
++        !std::isfinite(ref_bw_gbps)       || ref_bw_gbps <= 0.0 ||
++        layer_weight_bytes == 0) {
++        return v;
++    }
++    v.ref_one_pass_us      = double(layer_weight_bytes) / (ref_bw_gbps * 1e3);
++    v.achieved_gbps        = double(layer_weight_bytes) / (mean_6site_gpu_us * 1e3);
++    v.achieved_bw_fraction = v.achieved_gbps / ref_bw_gbps;
++    v.headroom_us          = mean_6site_gpu_us - v.ref_one_pass_us;
++    v.clears_gate          = v.headroom_us > k_headroom_gate_us_per_layer;
++    return v;
++}
++
++struct Observation {
++    int         layer        = -1;
++    Site        site         = Site::none;
++    WidthBucket width_bucket = WidthBucket::other;
++    int64_t     width        = 0;
++    int64_t     k_dim        = 0;
++    int64_t     n_rows       = 0;
++    uint64_t    weight_bytes = 0;
++    uintptr_t   src1_ptr     = 0;
++    KernelKind  kernel       = KernelKind::other;
++    bool        replayed     = false;
++    double      gpu_us       = 0.0;
++    double      host_us      = 0.0;
++    bool        has_host_us  = false;
++};
++
++struct SiteStats {
++    uint64_t calls            = 0;
++    uint64_t replayed_calls   = 0;
++    double   gpu_us_sum       = 0.0;
++    double   gpu_us_min       = std::numeric_limits<double>::infinity();
++    double   gpu_us_max       = 0.0;
++    double   host_us_sum      = 0.0;
++    uint64_t host_calls       = 0;
++    uint64_t weight_bytes_sum = 0;
++    std::array<uint64_t, k_num_kernels> kernel_counts{};
++    uint64_t shape_mismatch   = 0;
++};
++
++struct LayerWidthStats {
++    uint64_t complete_layers   = 0;
++    uint64_t same_input_layers = 0;
++    double   gpu_us_sum        = 0.0;
++    double   gpu_us_min        = std::numeric_limits<double>::infinity();
++    double   gpu_us_max        = 0.0;
++    uint64_t weight_bytes_sum  = 0;
++};
++
++struct Accumulator {
++    uint64_t seen_passes        = 0;
++    uint64_t sampled_passes     = 0;
++    uint64_t replayed_passes    = 0;
++    double   graph_host_us_sum  = 0.0;
++    std::array<std::array<SiteStats, k_num_sites>, k_num_widths> sites{};
++    std::array<LayerWidthStats, k_num_widths>                    layers{};
++
++    void record_pass(const Observation * obs, size_t n_obs, bool replayed_pass, double graph_host_us) {
++        if (!obs || n_obs == 0) {
++            return;
++        }
++        ++sampled_passes;
++        if (replayed_pass) {
++            ++replayed_passes;
++        }
++        if (std::isfinite(graph_host_us) && graph_host_us >= 0.0) {
++            graph_host_us_sum += graph_host_us;
++        }
++
++        struct LayerScratch {
++            uint8_t     mask             = 0;
++            WidthBucket width_bucket     = WidthBucket::other;
++            bool        width_consistent = true;
++            uintptr_t   first_src1       = 0;
++            bool        same_input       = true;
++            double      gpu_us           = 0.0;
++            uint64_t    weight_bytes     = 0;
++        };
++        std::array<LayerScratch, k_max_layers> per_layer{};
++        std::array<int, k_max_layers>          touched{};
++        size_t                                 n_touched = 0;
++
++        for (size_t i = 0; i < n_obs; ++i) {
++            const Observation & o = obs[i];
++            const int s_idx = int(o.site);
++            const int w_idx = int(o.width_bucket);
++            const int k_idx = int(o.kernel);
++            if (s_idx < 0 || s_idx >= k_num_sites || w_idx < 0 || w_idx >= k_num_widths) {
++                continue;
++            }
++            if (!std::isfinite(o.gpu_us) || o.gpu_us < 0.0) {
++                continue;
++            }
++            SiteStats & st = sites[w_idx][s_idx];
++            ++st.calls;
++            if (o.replayed) {
++                ++st.replayed_calls;
++            }
++            st.gpu_us_sum += o.gpu_us;
++            if (o.gpu_us < st.gpu_us_min) st.gpu_us_min = o.gpu_us;
++            if (o.gpu_us > st.gpu_us_max) st.gpu_us_max = o.gpu_us;
++            if (o.has_host_us && std::isfinite(o.host_us) && o.host_us >= 0.0) {
++                st.host_us_sum += o.host_us;
++                ++st.host_calls;
++            }
++            st.weight_bytes_sum += o.weight_bytes;
++            if (k_idx >= 0 && k_idx < k_num_kernels) {
++                ++st.kernel_counts[k_idx];
++            }
++            if (o.k_dim != k_expected_k || o.n_rows != k_expected_rows[s_idx]) {
++                ++st.shape_mismatch;
++            }
++
++            if (o.layer >= 0 && o.layer < k_max_layers) {
++                LayerScratch & ls = per_layer[o.layer];
++                if (ls.mask == 0) {
++                    touched[n_touched++] = o.layer;
++                    ls.width_bucket      = o.width_bucket;
++                    ls.first_src1        = o.src1_ptr;
++                } else {
++                    if (ls.width_bucket != o.width_bucket) {
++                        ls.width_consistent = false;
++                    }
++                    if (o.src1_ptr == 0 || ls.first_src1 == 0 || o.src1_ptr != ls.first_src1) {
++                        ls.same_input = false;
++                    }
++                }
++                const uint8_t bit = uint8_t(1u << s_idx);
++                if ((ls.mask & bit) == 0) {
++                    ls.mask         |= bit;
++                    ls.gpu_us       += o.gpu_us;
++                    ls.weight_bytes += o.weight_bytes;
++                }
++            }
++        }
++
++        for (size_t i = 0; i < n_touched; ++i) {
++            const LayerScratch & ls = per_layer[touched[i]];
++            if (ls.mask == 0x3Fu && ls.width_consistent) {
++                LayerWidthStats & lw = layers[int(ls.width_bucket)];
++                ++lw.complete_layers;
++                if (ls.same_input) {
++                    ++lw.same_input_layers;
++                }
++                lw.gpu_us_sum += ls.gpu_us;
++                if (ls.gpu_us < lw.gpu_us_min) lw.gpu_us_min = ls.gpu_us;
++                if (ls.gpu_us > lw.gpu_us_max) lw.gpu_us_max = ls.gpu_us;
++                lw.weight_bytes_sum += ls.weight_bytes;
++            }
++        }
++    }
++};
++
++} // namespace k31_kda_6proj_probe

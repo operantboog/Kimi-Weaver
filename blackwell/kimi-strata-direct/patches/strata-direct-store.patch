@@ -1,0 +1,1332 @@
+--- a/k31_hybrid_engine/k31_strata_backend.cu
++++ b/k31_hybrid_engine/k31_strata_backend.cu
+@@ -41,6 +41,10 @@
+ 
+ #include <algorithm>
+ #include "k31_host_budget.h"
++#include <iomanip>
++#include <filesystem>
++#include <memory>
++#include "chimera_v13_cold_store.hpp"
+ #include <array>
+ #include <bitset>
+ #include <cerrno>
+@@ -2139,6 +2143,160 @@
+         return fd;
+     }
+ 
++
++    using DirectStore = k31_chimera::HugeColdStore;
++    struct DirectLayer {
++        std::array<DirectStore::Source, 3> slab;
++        std::array<uint8_t, 616> widths{};
++        unsigned resident_width(unsigned expert) const { return widths.at(expert); }
++    };
++
++    static const char* direct_store_index() {
++        const char* value = std::getenv("K31_STRATA_DIRECT_COLD_INDEX");
++        return value && *value ? value : nullptr;
++    }
++
++    static bool direct_full_seed_plan() {
++        return direct_store_index() && env_int("K31_STRATA_DIRECT_FULL_SEEDS", 0, 0, 1) != 0;
++    }
++
++    std::vector<DirectLayer> direct_store_sources(const char* index) {
++        std::ifstream input(index);
++        if (!input) throw std::runtime_error("open Strata direct source index");
++        std::vector<DirectLayer> result(K31_MOE_LAYERS);
++        size_t records = 0;
++        for (int il = 0, slab = 0; input >> il >> slab;) {
++            if (il < 1 || il > K31_MOE_LAYERS || slab < 0 || slab >= 3)
++                throw std::runtime_error("Strata direct source index coordinate");
++            auto& source = result[il - 1].slab[slab];
++            if (!source.path.empty() || !(input >> source.offset >> source.bytes >> std::quoted(source.path)) ||
++                source.path.empty() || source.bytes != 616 * K31_GATE_BYTES)
++                throw std::runtime_error("Malformed Strata direct source index record");
++            ++records;
++        }
++        if (!input.eof() || records != K31_MOE_LAYERS * 3)
++            throw std::runtime_error("Incomplete Strata direct source index");
++
++        for (int il = 1; il <= K31_MOE_LAYERS; ++il) {
++            auto& widths = result[il - 1].widths;
++            std::vector<int> full_seeds;
++            for (int g = 0; g < n_gpus_; ++g) {
++                const auto& ctx = gpus_[g];
++                for (int slot = ctx.layer_beg[il]; slot < ctx.layer_end[il]; ++slot) {
++                    if (ctx.slot_width(slot) == 12) {
++                        const int expert = ctx.slot_seeds[slot];
++                        if (expert < 0 || expert >= 616 || widths[expert])
++                            throw std::runtime_error("Strata direct full-width seed");
++                        widths[expert] = 12;
++                        full_seeds.push_back(expert);
++                    }
++                }
++            }
++            if (direct_full_seed_plan()) {
++                const auto mutable_count = std::min(full_seeds.size(), size_t(
++                    env_int("K31_STRATA_DIRECT_MUTABLE_FULL_PER_LAYER", 1, 1, 4)));
++                std::partial_sort(full_seeds.begin(), full_seeds.begin() + mutable_count, full_seeds.end(),
++                    [&](int a, int b) {
++                        const auto* frequency = raw_decode_counts_[il];
++                        return frequency[a] != frequency[b] ? frequency[a] < frequency[b] : a > b;
++                    });
++                for (size_t i = 0; i < mutable_count; ++i) widths[full_seeds[i]] = 0;
++            }
++        }
++        return result;
++    }
++
++    static void check_direct_source(const DirectStore::Source& source, const void* ptr,
++                                    const std::vector<HostMapping>& mappings) {
++        const uintptr_t pos = reinterpret_cast<uintptr_t>(ptr);
++        const auto at = std::find_if(mappings.begin(), mappings.end(), [&](const auto& map) {
++            return pos >= map.begin && pos < map.end;
++        });
++        struct stat st{};
++        if (at == mappings.end() || !at->inode || source.bytes > at->end - pos ||
++            source.offset != at->file_offset + pos - at->begin || stat(source.path.c_str(), &st) != 0 ||
++            !S_ISREG(st.st_mode) || uint64_t(st.st_ino) != at->inode ||
++            major(st.st_dev) != at->dev_major || minor(st.st_dev) != at->dev_minor)
++            throw std::runtime_error("Strata direct source does not match the mapped GGUF tensor");
++    }
++
++    void check_direct_vram(bool registered) const {
++        constexpr size_t mib = 1ull << 20;
++        constexpr size_t pte_reserve = 800 * mib;
++        const char* phase = registered ? "registered" : "admission";
++        int previous_device = 0;
++        const auto check_cuda = [](cudaError_t result, const char* operation) {
++            if (result != cudaSuccess)
++                throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(result));
++        };
++        check_cuda(cudaGetDevice(&previous_device), "get device before Strata direct VRAM check");
++        try {
++            for (const auto& gpu : gpus_) {
++                size_t free = 0, total = 0;
++                const size_t floor = (gpu.dev_id == 0 ? 1800u : 512u) * mib;
++                const size_t required = floor + (registered ? 0 : pte_reserve);
++                check_cuda(cudaSetDevice(gpu.dev_id), "set device for Strata direct VRAM check");
++                check_cuda(cudaMemGetInfo(&free, &total), "Strata direct free device memory");
++                fprintf(stderr, "[K31-Strata DIRECT VRAM] phase=%s rank=%d free_bytes=%zu required_bytes=%zu\n",
++                        phase, gpu.dev_id, free, required);
++                if (free < required)
++                    throw std::runtime_error("Strata direct GPU " + std::to_string(gpu.dev_id) +
++                                             " VRAM below " + phase + " requirement");
++            }
++            check_cuda(cudaSetDevice(previous_device), "restore device after Strata direct VRAM check");
++        } catch (...) {
++            cudaSetDevice(previous_device);
++            throw;
++        }
++    }
++
++    void ensure_direct_store(const char* index, int il, const k31_strata_layer_args& args,
++                             const std::vector<HostMapping>& mappings) {
++        if (!direct_cold_store_) direct_sources_ = direct_store_sources(index);
++        const auto& layer = direct_sources_.at(il - 1);
++        check_direct_source(layer.slab[0], args.gate_exps->data, mappings);
++        check_direct_source(layer.slab[1], args.up_exps->data, mappings);
++        check_direct_source(layer.slab[2], args.down_exps->data, mappings);
++        if (direct_cold_store_) return;
++
++        check_direct_vram(false);
++        auto layout = DirectStore::make_layout(direct_sources_);
++        const size_t bytes = layout.mapping_bytes;
++        const size_t frozen = size_t(K31_MOE_LAYERS) * 616 - layout.payload_bytes / K31_EXP_BYTES;
++        fprintf(stderr, "[K31-Strata DIRECT PLAN] full_seed_plan=%d frozen_full=%zu packed_bytes=%zu available_bytes=%zu\n",
++                int(direct_full_seed_plan()), frozen, bytes, k31_host_budget::read().available);
++        auto options = DirectStore::default_options();
++        options.manifest = "/var/tmp/k31-coldstore/strata616.cold.json";
++        auto store = std::make_unique<DirectStore>(std::move(layout), options);
++        store->register_devices();
++        check_direct_vram(true);
++        PinSpans borrowed;
++        for (unsigned l = 0; l < K31_MOE_LAYERS; ++l) {
++            const size_t count = std::count_if(direct_sources_[l].widths.begin(), direct_sources_[l].widths.end(),
++                                               [](auto width) { return width != 12; });
++            if (!count) continue;
++            for (unsigned slab = 0; slab < 3; ++slab) {
++                const auto base = reinterpret_cast<uintptr_t>(store->host(l, slab));
++                auto span = PinSpan{base + count * K31_GATE_BYTES, false};
++                span.mapped_checked = (1u << n_gpus_) - 1;
++                for (int rank = 0; rank < n_gpus_; ++rank)
++                    span.mapped[rank] = store->device(gpus_[rank].dev_id, l, slab);
++                borrowed.emplace(base, span);
++            }
++        }
++        // This path replaces the legacy GGUF registrations for every routed layer.
++        GGML_ASSERT(pin_spans_.empty());
++        pin_spans_.swap(borrowed);
++        pinned_bytes_total_ = store->registration_bytes();
++        direct_cold_store_ = std::move(store);
++        fprintf(stderr, "[K31-Strata DIRECT] frozen_full=%zu packed_bytes=%zu register_bytes=%zu\n",
++                frozen, bytes, pinned_bytes_total_);
++    }
++
++    bool direct_fixed(int il, int expert) const {
++        return direct_cold_store_ && direct_cold_store_->cold_offset(il - 1, expert) < 0;
++    }
++
+     static size_t reclaim_gguf_cache(const HostMapping& mapping, uintptr_t pos, size_t len, size_t page) {
+         void* ptr = reinterpret_cast<void*>(pos);
+         std::vector<unsigned char> resident(len / page);
+@@ -2558,6 +2716,8 @@
+             cudaGetLastError();
+         }
+         pin_spans_.clear();
++        direct_cold_store_.reset();
++        direct_sources_.clear();
+         pinned_bytes_total_ = pinned_read_only_bytes_ = pinned_cow_bytes_ = 0;
+         lowest_normal_headroom_ = lowest_live_headroom_ = SIZE_MAX;
+         pin_fail_count_ = {};
+@@ -2659,7 +2819,8 @@
+             non_overlapping(g_base, g_bytes, d_base, d_bytes) &&
+             non_overlapping(u_base, u_bytes, d_base, d_bytes);
+ 
+-        const auto mappings = strides_ok && swizzle_host_ ? host_mappings() : std::vector<HostMapping>{};
++        const char* direct = direct_store_index();
++        const auto mappings = strides_ok && (swizzle_host_ || direct) ? host_mappings() : std::vector<HostMapping>{};
+         const bool writable_ok =
+             is_host_range_private_rw(mappings, g_base, g_bytes) &&
+             is_host_range_private_rw(mappings, u_base, u_bytes) &&
+@@ -2675,7 +2836,12 @@
+             fprintf(stderr, "[K31-Strata] Mixed arena requires the 92-layer 616-expert Matryoshka-12S layout\n");
+             std::abort();
+         }
+-        const bool do_transpose = swizzle_host_ && strides_ok && writable_ok;
++        if (direct) {
++            if (!is_matry12 || !mixed_arena_ || E != 616 || n_gpus_ != 4 || il < 1 || il > K31_MOE_LAYERS)
++                throw std::runtime_error("Strata direct cold store requires four GPUs and the mixed Matryoshka arena");
++            ensure_direct_store(direct, il, args, mappings);
++        }
++        const bool do_transpose = !direct && swizzle_host_ && strides_ok && writable_ok;
+         const bool do_swizzle   = !is_matry12 && do_transpose;
+         const auto seeds = layer_seed_order(il, E, bias);
+         bool seeded[K31_MAX_EXPS] = {};
+@@ -2782,7 +2948,17 @@
+         for (int e = 0; e < E; ++e) {
+             ExpertHostDesc& desc = layer_exp_desc_[il][e];
+             desc = {};
+-            if (do_transpose) {
++            if (direct && !direct_fixed(il, e)) {
++                const size_t offset = size_t(direct_cold_store_->cold_offset(il - 1, e)) * K31_GATE_BYTES;
++                desc.gate_ptr = direct_cold_store_->host(il - 1, 0) + offset;
++                desc.up_ptr   = direct_cold_store_->host(il - 1, 1) + offset;
++                desc.down_ptr = direct_cold_store_->host(il - 1, 2) + offset;
++                desc.n_segs = 3;
++                desc.segs[0] = {args.gate_exps->buffer, desc.gate_ptr, K31_GATE_BYTES, 0, true};
++                desc.segs[1] = {args.up_exps->buffer, desc.up_ptr, K31_UP_BYTES, K31_GATE_BYTES, true};
++                desc.segs[2] = {args.down_exps->buffer, desc.down_ptr, K31_DOWN_BYTES,
++                                K31_GATE_BYTES + K31_UP_BYTES, true};
++            } else if (do_transpose) {
+                 ggml_backend_buffer_t mbuf[3];
+                 const uint8_t*        mptr[3];
+                 for (int m = 0; m < 3; ++m) {
+@@ -2816,12 +2992,12 @@
+             }
+         }
+         for (int e : seeds) layer_exp_desc_[il][e].initial_seed = true;
+-        const bool priority_pin = pin_supported_ && is_matry12 && !do_transpose && E == 616 &&
++        const bool priority_pin = !direct && pin_supported_ && is_matry12 && !do_transpose && E == 616 &&
+             il >= 1 && il <= K31_MOE_LAYERS &&
+             env_int("K31_STRATA_STRIPE_PRIORITY_PIN", !pin_cap_bytes_ || pin_cap_bytes_ < (440ULL << 30), 0, 1);
+         // Register each layer's 8-stripe prefixes on first use. Reserve the third
+         // slabs until the last MoE layer has installed its descriptors.
+-        register_cold_intervals(il, E, 0, priority_pin ? 2 : 3);
++        if (!direct) register_cold_intervals(il, E, 0, priority_pin ? 2 : 3);
+ 
+         st.n_exp        = E;
+         st.gate_base    = args.gate_exps->data;
+@@ -3663,7 +3839,7 @@
+                 for (int slot = lb; slot < le; ++slot) {
+                     if (ctx.slot_width(slot) < uniq_stripes[u]) continue;
+                     const int e0 = ctx.slot_exp[slot];
+-                    if (e0 < 0 || uniq_pos_of[e0] >= 0) continue;
++                    if (e0 < 0 || uniq_pos_of[e0] >= 0 || direct_fixed(il, e0)) continue;
+                     const float crf = decayed_crf(il, e0);
+                     if (crf < victim_crf) {
+                         victim_crf = crf;
+@@ -5214,6 +5390,8 @@
+     friend void test_mixed_residency();
+ #endif
+     PinSpans pin_spans_;
++    std::vector<DirectLayer> direct_sources_;
++    std::unique_ptr<DirectStore> direct_cold_store_;
+     size_t pin_cap_bytes_      = 0;
+     size_t pinned_bytes_total_ = 0;
+     size_t lowest_normal_headroom_ = SIZE_MAX;
+@@ -6127,8 +6305,9 @@
+                 }
+             } else if (mixed_arena_) {
+                 const int* schedule = il >= matry_deep_min_il_ ? matry_deep_sched_ : matry_sched_;
+-                const auto value = k31_mixed_arena::demand(schedule, decode_top_k_, tier_b_stripes_,
++                auto value = k31_mixed_arena::demand(schedule, decode_top_k_, tier_b_stripes_,
+                     il >= std::min(matry_deep_min_il_, 74) || force_exact_decode_ || matry_draft_only_);
++                if (direct_full_seed_plan()) value.prefix = 0;
+                 seeds = k31_mixed_arena::pack(raw_decode_counts_[il], 616, budgets, tier_b_stripes_, value);
+             }
+             for (int r = 0; r < n_gpus_; ++r) {
+--- /dev/null
++++ b/k31_hybrid_engine/chimera_v13_cold_store.hpp
+@@ -0,0 +1,620 @@
++#pragma once
++#include "k31_host_budget.h"
++#include "speedfirst_state_vault.hpp"
++
++#include <array>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <limits>
++#include <map>
++#include <system_error>
++#include <utility>
++#include <linux/magic.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#include <sys/statfs.h>
++#include <sys/statvfs.h>
++
++#ifdef __CUDACC__
++#include <cuda_runtime.h>
++#endif
++
++namespace k31_chimera {
++namespace cold_store_detail {
++inline constexpr size_t alignment = 2ull << 20;
++inline constexpr size_t fingerprint_bytes = 1ull << 20;
++inline constexpr size_t driver_reserve = 4ull << 30;
++inline constexpr unsigned reader_count = 8;
++
++inline std::system_error os_error(const std::string& operation) {
++    return std::system_error(errno, std::generic_category(), operation);
++}
++
++inline size_t align_up(size_t value, size_t alignment_bytes) {
++    if (value > SIZE_MAX - (alignment_bytes - 1)) throw std::overflow_error("cold store alignment");
++    return (value + alignment_bytes - 1) & ~(alignment_bytes - 1);
++}
++
++struct File {
++    int fd;
++    explicit File(int descriptor) : fd(descriptor) {}
++    File(const File&) = delete;
++    File& operator=(const File&) = delete;
++    ~File() { if (fd >= 0) close(fd); }
++};
++
++struct TemporaryFile {
++    std::string path;
++    File file;
++
++    static int create(std::string& name) { return mkostemp(name.data(), O_CLOEXEC); }
++    explicit TemporaryFile(const std::filesystem::path& name)
++        : path(name.string() + ".XXXXXX"), file(create(path)) {}
++    ~TemporaryFile() { if (file.fd >= 0 && !path.empty()) unlink(path.c_str()); }
++
++    void publish(const std::filesystem::path& destination) {
++        if (rename(path.c_str(), destination.c_str())) throw os_error("publish " + destination.string());
++        path.clear();
++    }
++};
++
++struct Mapping {
++    uint8_t* base = nullptr;
++    size_t bytes = 0;
++    Mapping() = default;
++    Mapping(const Mapping&) = delete;
++    Mapping& operator=(const Mapping&) = delete;
++    ~Mapping() { reset(); }
++    void reset() {
++        if (base) munmap(base, bytes);
++        base = nullptr;
++        bytes = 0;
++    }
++    void map(size_t length, int fd, bool huge) {
++        if (!length) return;
++        if (huge) {
++            void* mapped = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            if (mapped == MAP_FAILED) throw os_error("cold hugetlbfs mmap");
++            base = static_cast<uint8_t*>(mapped);
++            bytes = length;
++            if (uintptr_t(base) % alignment) {
++                reset();
++                throw std::runtime_error("cold hugetlbfs base alignment");
++            }
++            return;
++        }
++        if (length > SIZE_MAX - alignment) throw std::overflow_error("cold mmap size");
++        const size_t reservation_bytes = length + alignment;
++        const int protection = fd < 0 ? PROT_READ | PROT_WRITE : PROT_NONE;
++        void* reservation = mmap(nullptr, reservation_bytes, protection,
++                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (reservation == MAP_FAILED) throw os_error("reserve aligned cold store");
++        const auto first = reinterpret_cast<uintptr_t>(reservation);
++        auto* aligned = reinterpret_cast<uint8_t*>(align_up(first, alignment));
++        if (fd >= 0 && mmap(aligned, length, PROT_READ | PROT_WRITE,
++                            MAP_FIXED | MAP_SHARED, fd, 0) == MAP_FAILED) {
++            const auto error = os_error("map shared cold store");
++            munmap(reservation, reservation_bytes);
++            throw error;
++        }
++        const size_t prefix = uintptr_t(aligned) - first;
++        if (prefix) munmap(reservation, prefix);
++        munmap(aligned + length, alignment - prefix);
++        base = aligned;
++        bytes = length;
++        if (fd < 0 && madvise(base, bytes, MADV_HUGEPAGE)) {
++            const auto error = os_error("enable THP for anonymous cold store");
++            reset();
++            throw error;
++        }
++    }
++};
++
++inline void pread_all(int fd, uint8_t* output, size_t bytes, uint64_t offset) {
++    while (bytes) {
++        const auto n = pread(fd, output, bytes, off_t(offset));
++        if (n < 0 && errno == EINTR) continue;
++        if (n < 0) throw os_error("cold shard pread");
++        if (n == 0) throw std::runtime_error("short cold shard read");
++        output += n;
++        bytes -= size_t(n);
++        offset += uint64_t(n);
++    }
++}
++
++inline int drop_cache(int fd, uint64_t offset, size_t bytes) {
++    const uint64_t page = size_t(sysconf(_SC_PAGESIZE));
++    const auto first = (offset + page - 1) & ~(page - 1);
++    const auto end = (offset + bytes) & ~(page - 1);
++    return end <= first ? 0 : posix_fadvise(fd, off_t(first), off_t(end - first), POSIX_FADV_DONTNEED);
++}
++
++inline std::string digest_hex(const std::array<uint8_t, 32>& bytes) {
++    constexpr char hex[] = "0123456789abcdef";
++    std::string result;
++    result.reserve(bytes.size() * 2);
++    for (uint8_t byte : bytes) {
++        result.push_back(hex[byte >> 4]);
++        result.push_back(hex[byte & 15]);
++    }
++    return result;
++}
++
++inline std::string hash_span(int fd, uint64_t offset, size_t bytes) {
++    std::array<uint8_t, 64 * 1024> buffer;
++    k31vault::SHA256 hash;
++    for (size_t done = 0; done < bytes;) {
++        const size_t count = std::min(bytes - done, buffer.size());
++        pread_all(fd, buffer.data(), count, offset + done);
++        hash.update(buffer.data(), count);
++        done += count;
++    }
++    drop_cache(fd, offset, bytes);
++    return digest_hex(hash.finish());
++}
++
++inline std::string inode_stamp(const struct stat& st) {
++    std::ostringstream out;
++    out << st.st_dev << ':' << st.st_ino << ':' << st.st_size << ':'
++        << st.st_mtim.tv_sec << ':' << st.st_mtim.tv_nsec << ':'
++        << st.st_ctim.tv_sec << ':' << st.st_ctim.tv_nsec;
++    return out.str();
++}
++
++inline struct stat file_stat(int fd, const std::string& path) {
++    struct stat st{};
++    if (fd < 0 || fstat(fd, &st)) throw os_error("stat " + path);
++    if (!S_ISREG(st.st_mode) || st.st_size <= 0) throw std::runtime_error("invalid cold store file: " + path);
++    return st;
++}
++
++inline void quote(std::ostream& out, const std::string& value) {
++    constexpr char hex[] = "0123456789abcdef";
++    out << '"';
++    for (unsigned char byte : value) {
++        if (byte < 32) out << "\\u00" << hex[byte >> 4] << hex[byte & 15];
++        else {
++            if (byte == '"' || byte == '\\') out << '\\';
++            out << char(byte);
++        }
++    }
++    out << '"';
++}
++
++inline void write_atomic(const std::filesystem::path& path, const std::string& contents) {
++    TemporaryFile temp(path);
++    if (temp.file.fd < 0) throw os_error("create " + path.string());
++    for (size_t done = 0; done < contents.size();) {
++        const auto n = write(temp.file.fd, contents.data() + done, contents.size() - done);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) throw os_error("write " + path.string());
++        done += size_t(n);
++    }
++    if (fsync(temp.file.fd)) throw os_error("sync " + path.string());
++    temp.publish(path);
++}
++
++inline std::string read_seal(const std::filesystem::path& path) {
++    std::ifstream file(path);
++    std::string line;
++    if (file) std::getline(file, line);
++    return line;
++}
++}
++
++// The source layer and slab indices are zero-based. A width-12 expert has no
++// record in the store. Every other expert has its three complete original slabs.
++class HugeColdStore {
++public:
++    static constexpr unsigned model_layers = 92;
++    static constexpr unsigned model_experts = 616;
++    static constexpr size_t model_slab_record_bytes = 2'838'528;
++    static constexpr size_t minimum_free_bytes = 60ull << 30;
++    static_assert(model_layers * 3ull * model_experts * model_slab_record_bytes == 482'595'176'448ull);
++
++    struct Geometry { unsigned layers, experts; size_t record_bytes; };
++    struct Source { std::string path; uint64_t offset; size_t bytes; };
++    struct Region {
++        Source source;
++        size_t offset = 0, payload_bytes = 0;
++    };
++    struct Layer {
++        std::array<Region, 3> slab;
++        std::vector<uint8_t> widths;
++        std::vector<int> cold_offset;
++        std::vector<unsigned> cold_indices;
++    };
++    struct Layout {
++        size_t record_bytes = 0, payload_bytes = 0, mapping_bytes = 0;
++        std::vector<Layer> layers;
++    };
++    struct Options {
++        std::filesystem::path backing_directory;
++        std::filesystem::path manifest;
++        size_t min_free_bytes = minimum_free_bytes;
++        bool load_anonymous = true;
++    };
++
++    template<class Locations>
++    static Layout make_layout(const Locations& locations,
++                              Geometry geometry = {model_layers, model_experts, model_slab_record_bytes}) {
++        using namespace cold_store_detail;
++        if (locations.size() != geometry.layers || !geometry.layers || !geometry.experts ||
++            !geometry.record_bytes || geometry.record_bytes > INT64_MAX / geometry.experts)
++            throw std::invalid_argument("cold store source geometry");
++        Layout result;
++        result.record_bytes = geometry.record_bytes;
++        result.layers.resize(locations.size());
++        const size_t source_bytes = geometry.record_bytes * geometry.experts;
++        for (size_t layer = 0; layer < locations.size(); ++layer) {
++            const auto& location = locations[layer];
++            auto& entry = result.layers[layer];
++            entry.widths.resize(geometry.experts);
++            entry.cold_offset.resize(geometry.experts, -1);
++            for (unsigned expert = 0; expert < geometry.experts; ++expert) {
++                const unsigned width = location.resident_width(expert);
++                if (width != 0 && width != 8 && width != 12) throw std::invalid_argument("invalid cold store resident width");
++                entry.widths[expert] = uint8_t(width);
++                if (width == 12) continue;
++                entry.cold_offset[expert] = int(entry.cold_indices.size());
++                entry.cold_indices.push_back(expert);
++            }
++            for (unsigned slab = 0; slab < entry.slab.size(); ++slab) {
++                const auto& source = location.slab[slab];
++                if (source.path.empty() || source.path.find('\0') != std::string::npos || source.bytes != source_bytes ||
++                    source.offset > uint64_t(INT64_MAX) - source.bytes)
++                    throw std::invalid_argument("cold store source slab bounds");
++                const size_t payload = entry.cold_indices.size() * geometry.record_bytes;
++                entry.slab[slab] = {{source.path, source.offset, source.bytes}, result.mapping_bytes, payload};
++                result.payload_bytes = k31vault::add(result.payload_bytes, payload);
++                result.mapping_bytes = k31vault::add(result.mapping_bytes, align_up(payload, alignment));
++            }
++        }
++        if (result.mapping_bytes > INT64_MAX) throw std::overflow_error("cold store backing file size");
++        return result;
++    }
++
++    static Options default_options() {
++        const char* backing = std::getenv("K31_COLDSTORE_DIR");
++        return {backing && *backing ? backing : "/mnt/k31-cold", "/var/tmp/k31-coldstore/kimi616e.cold.json"};
++    }
++
++    explicit HugeColdStore(Layout layout) : HugeColdStore(std::move(layout), default_options()) {}
++    HugeColdStore(Layout layout, const Options& options) : layout_(std::move(layout)) {
++        using namespace cold_store_detail;
++        const auto begin = std::chrono::steady_clock::now();
++        min_free_bytes_ = options.min_free_bytes;
++        const auto sources = fingerprint_sources(layout_);
++        const auto identity = layout_json(layout_, sources);
++        std::filesystem::create_directories(options.manifest.parent_path());
++        const File lock(open((options.manifest.string() + ".lock").c_str(),
++                             O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
++        if (lock.fd < 0) throw os_error("open cold store build lock");
++        int locked;
++        do { locked = flock(lock.fd, LOCK_EX); } while (locked && errno == EINTR);
++        if (locked) throw os_error("lock cold store build");
++        if (!layout_.mapping_bytes) backing_ = "empty";
++        else if (!try_persistent(options, identity, sources)) {
++            if (options.load_anonymous) {
++                require_reserve(layout_.mapping_bytes, "anonymous allocation");
++                mapping_.map(layout_.mapping_bytes, -1, false);
++                populate(sources, false);
++                backing_ = "anonymous_thp";
++            } else {
++                backing_ = "anonymous_deferred";
++            }
++        }
++        const auto populate_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
++        write_atomic(options.manifest, "{\"backing\":\"" + backing_ + "\",\"persistent_reused\":" +
++                     (reused_ ? "true" : "false") + ",\"layout\":" + identity + "}\n");
++        fprintf(stderr, "[K31-COLD-STORE] backing=%s reused=%d payload_bytes=%zu mapping_bytes=%zu "
++                "populate_s=%.3f fadvise_errors=%zu manifest=%s\n", backing_.c_str(), int(reused_),
++                layout_.payload_bytes, layout_.mapping_bytes, populate_s, fadvise_errors_, options.manifest.c_str());
++        device_regions_.resize(layout_.layers.size() * 3);
++        pinned_.reserve(device_regions_.size());
++    }
++    HugeColdStore(const HugeColdStore&) = delete;
++    HugeColdStore& operator=(const HugeColdStore&) = delete;
++    ~HugeColdStore() {
++#ifdef __CUDACC__
++        unregister_devices();
++#endif
++    }
++
++    const uint8_t* host(unsigned layer, unsigned slab) const {
++        const auto& region = layout_.layers.at(layer).slab.at(slab);
++        return mapping_.base && region.payload_bytes ? mapping_.base + region.offset : nullptr;
++    }
++    const uint8_t* device(unsigned rank, unsigned layer, unsigned slab) const {
++        layout_.layers.at(layer).slab.at(slab);
++        return device_regions_.at(size_t(layer) * 3 + slab).at(rank);
++    }
++    int cold_offset(unsigned layer, unsigned expert) const {
++        return layout_.layers.at(layer).cold_offset.at(expert);
++    }
++    size_t registration_bytes() const { return registration_bytes_; }
++    size_t payload_bytes() const { return layout_.payload_bytes; }
++    const std::string& backing() const { return backing_; }
++
++#ifdef __CUDACC__
++    void register_devices() {
++        using namespace cold_store_detail;
++        if (!pinned_.empty() || (layout_.mapping_bytes && !mapping_.base))
++            throw std::logic_error("invalid cold store registration state");
++        const auto start = std::chrono::steady_clock::now();
++        const size_t page_bytes = size_t(sysconf(_SC_PAGESIZE));
++        // Anonymous pages were already faulted in and cannot swap in the
++        // guarded worker. Account for page and driver metadata additional to
++        // that resident footprint. Existing tmpfs contents can be nonresident.
++        constexpr size_t metadata_reserve = 48ull << 20;
++        const bool resident = backing_ == "anonymous_thp" || backing_ == "hugetlbfs" ||
++                              (backing_ == "tmpfs" && !reused_);
++        size_t minimum_available = std::numeric_limits<size_t>::max();
++        int previous_device = 0;
++        check_cuda(cudaGetDevice(&previous_device), "cudaGetDevice");
++        try {
++            for (size_t li = 0; li < layout_.layers.size(); ++li) {
++                for (size_t slab = 0; slab < 3; ++slab) {
++                    const auto& region = layout_.layers[li].slab[slab];
++                    if (!region.payload_bytes) continue;
++                    const size_t bytes = align_up(region.payload_bytes, page_bytes);
++                    const size_t available = k31_host_budget::read().available;
++                    const size_t pending = metadata_reserve + (resident ? 0 : bytes);
++                    if (!k31_host_budget::can_register(available, min_free_bytes_, pending))
++                        throw std::runtime_error("60 GiB host floor prevents registering cold store region " +
++                            std::to_string(li) + "/" + std::to_string(slab) + " available=" +
++                            std::to_string(available) + " incremental_bytes=" + std::to_string(pending));
++                    auto* base = mapping_.base + region.offset;
++                    check_cuda(cudaSetDevice(0), "cudaSetDevice(0)");
++                    check_cuda(cudaHostRegister(base, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable),
++                               "cudaHostRegister cold layer " + std::to_string(li) + "/" + std::to_string(slab));
++                    pinned_.push_back(base);
++                    registration_bytes_ += bytes;
++                    for (int rank = 0; rank < 4; ++rank) {
++                        check_cuda(cudaSetDevice(rank), "cudaSetDevice for cold alias");
++                        void* alias = nullptr;
++                        check_cuda(cudaHostGetDevicePointer(&alias, base, 0), "cudaHostGetDevicePointer cold alias");
++                        device_regions_[li * 3 + slab][rank] = static_cast<const uint8_t*>(alias);
++                    }
++                    const size_t after = k31_host_budget::read().available;
++                    minimum_available = std::min(minimum_available, after);
++                    if (after < min_free_bytes_)
++                        throw std::runtime_error("60 GiB host floor after cold registration region " +
++                            std::to_string(li) + "/" + std::to_string(slab) + " available=" + std::to_string(after));
++                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
++                }
++            }
++            require_reserve(0, "post-registration", 0);
++            check_cuda(cudaSetDevice(previous_device), "restore CUDA device after cold registration");
++        } catch (...) {
++            unregister_devices();
++            cudaSetDevice(previous_device);
++            throw;
++        }
++        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++        fprintf(stderr,"[K31-COLD-REGISTER] regions=%zu registration_bytes=%zu register_s=%.3f sec_per_GiB=%.6f\n",
++                pinned_.size(), registration_bytes_, elapsed,
++                registration_bytes_ ? elapsed / (double(registration_bytes_) / (1ull << 30)) : 0.0);
++        fprintf(stderr, "[K31-COLD-REGISTER] minimum_mem_available_bytes=%zu\n",
++                pinned_.empty() ? size_t(0) : minimum_available);
++    }
++#endif
++
++private:
++    using Clock = std::chrono::steady_clock;
++    struct Fingerprint {
++        uint64_t bytes;
++        std::string stamp, first_sha256, last_sha256;
++    };
++    using Sources = std::map<std::string, Fingerprint>;
++
++    Layout layout_;
++    cold_store_detail::Mapping mapping_;
++    size_t min_free_bytes_ = 0, registration_bytes_ = 0, fadvise_errors_ = 0;
++    std::string backing_;
++    bool reused_ = false;
++    std::vector<std::array<const uint8_t*, 4>> device_regions_;
++    std::vector<void*> pinned_;
++
++    static Sources fingerprint_sources(const Layout& layout) {
++        using namespace cold_store_detail;
++        Sources sources;
++        for (const auto& layer : layout.layers) for (const auto& region : layer.slab) {
++            const auto& span = region.source;
++            auto existing = sources.find(span.path);
++            if (existing == sources.end()) {
++                const File file(open(span.path.c_str(), O_RDONLY | O_CLOEXEC));
++                const auto before = file_stat(file.fd, span.path);
++                const size_t sample = std::min(uint64_t(before.st_size), uint64_t(fingerprint_bytes));
++                Fingerprint digest{uint64_t(before.st_size), inode_stamp(before),
++                                   hash_span(file.fd, 0, sample), hash_span(file.fd, uint64_t(before.st_size) - sample, sample)};
++                if (inode_stamp(file_stat(file.fd, span.path)) != digest.stamp)
++                    throw std::runtime_error("cold source changed during fingerprint: " + span.path);
++                existing = sources.emplace(span.path, std::move(digest)).first;
++            }
++            if (span.offset + span.bytes > existing->second.bytes)
++                throw std::invalid_argument("cold slab exceeds source: " + span.path);
++        }
++        return sources;
++    }
++
++    static std::string layout_json(const Layout& layout, const Sources& sources) {
++        using namespace cold_store_detail;
++        k31vault::SHA256 profile;
++        for (const auto& layer : layout.layers) profile.update(layer.widths.data(), layer.widths.size());
++        std::ostringstream out;
++        out << "{\"schema\":1,\"alignment\":" << alignment << ",\"record_bytes\":" << layout.record_bytes
++            << ",\"payload_bytes\":" << layout.payload_bytes << ",\"mapping_bytes\":" << layout.mapping_bytes
++            << ",\"hot_profile_sha256\":\"" << digest_hex(profile.finish()) << "\",\"layers\":[";
++        for (size_t index = 0; index < layout.layers.size(); ++index) {
++            const auto& layer = layout.layers[index];
++            if (index) out << ',';
++            out << "{\"resident_widths\":[";
++            for (size_t i = 0; i < layer.widths.size(); ++i) out << (i ? "," : "") << unsigned(layer.widths[i]);
++            out << "],\"cold_offset\":[";
++            for (size_t i = 0; i < layer.cold_offset.size(); ++i) out << (i ? "," : "") << layer.cold_offset[i];
++            out << "],\"regions\":[";
++            for (size_t slab = 0; slab < 3; ++slab) {
++                const auto& region = layer.slab[slab];
++                if (slab) out << ',';
++                out << "{\"offset\":" << region.offset << ",\"count\":" << layer.cold_indices.size()
++                    << ",\"payload_bytes\":" << region.payload_bytes << ",\"source_offset\":" << region.source.offset
++                    << ",\"source_bytes\":" << region.source.bytes << ",\"source\":";
++                quote(out, region.source.path);
++                out << '}';
++            }
++            out << "]}";
++        }
++        out << "],\"sources\":[";
++        bool first = true;
++        for (const auto& [path, digest] : sources) {
++            if (!first) out << ',';
++            first = false;
++            out << "{\"path\":";
++            quote(out, path);
++            out << ",\"bytes\":" << digest.bytes << ",\"first_1m_sha256\":\"" << digest.first_sha256
++                << "\",\"last_1m_sha256\":\"" << digest.last_sha256 << "\"}";
++        }
++        out << "]}";
++        return out.str();
++    }
++
++    void require_reserve(size_t pending, const char* step,
++                         size_t extra = cold_store_detail::driver_reserve) const {
++        const auto available = k31_host_budget::read().available;
++        if (available < min_free_bytes_ || available - min_free_bytes_ < extra ||
++            available - min_free_bytes_ - extra < pending)
++            throw std::runtime_error(std::string("cold store RAM floor at ") + step +
++                                     ": available=" + std::to_string(available) +
++                                     " floor=" + std::to_string(min_free_bytes_) +
++                                     " pending=" + std::to_string(pending) + " driver=" + std::to_string(extra));
++    }
++
++    void populate(const Sources& sources, bool already_allocated) {
++        using namespace cold_store_detail;
++        const auto start = Clock::now();
++        for (size_t li = 0; li < layout_.layers.size(); ++li) {
++            const auto& layer = layout_.layers[li];
++            for (const auto& region : layer.slab) {
++                if (!region.payload_bytes) continue;
++                require_reserve(already_allocated ? 0 : region.payload_bytes, "before fault-in");
++                const auto& source = region.source;
++                const File file(open(source.path.c_str(), O_RDONLY | O_CLOEXEC));
++                const auto& expected = sources.at(source.path).stamp;
++                if (inode_stamp(file_stat(file.fd, source.path)) != expected)
++                    throw std::runtime_error("cold source changed before packing: " + source.path);
++                auto* destination = mapping_.base + region.offset;
++                const auto& keep = layer.cold_indices;
++                const size_t workers = std::min<size_t>(reader_count, keep.size());
++                std::atomic<size_t> advice_errors{0};
++                std::array<std::exception_ptr, reader_count> errors{};
++                std::array<std::thread, reader_count> threads;
++                auto read_worker = [&](size_t worker) {
++                    try {
++                        const size_t end = keep.size() * (worker + 1) / workers;
++                        for (size_t first = keep.size() * worker / workers; first < end;) {
++                            size_t next = first + 1;
++                            while (next < end && keep[next] == keep[next - 1] + 1 && next - first < 4) ++next;
++                            const size_t bytes = (next - first) * layout_.record_bytes;
++                            const uint64_t offset = source.offset + size_t(keep[first]) * layout_.record_bytes;
++                            pread_all(file.fd, destination + first * layout_.record_bytes, bytes, offset);
++                            if (drop_cache(file.fd, offset, bytes)) ++advice_errors;
++                            first = next;
++                        }
++                    } catch (...) {
++                        errors[worker] = std::current_exception();
++                    }
++                };
++                try {
++                    for (size_t w = 0; w < workers; ++w) threads[w] = std::thread(read_worker, w);
++                } catch (...) {
++                    for (auto& thread : threads) if (thread.joinable()) thread.join();
++                    throw;
++                }
++                for (auto& thread : threads) if (thread.joinable()) thread.join();
++                for (const auto& error : errors) if (error) std::rethrow_exception(error);
++                fadvise_errors_ += advice_errors.load() + size_t(drop_cache(file.fd, source.offset, source.bytes) != 0);
++                if (inode_stamp(file_stat(file.fd, source.path)) != expected)
++                    throw std::runtime_error("cold source changed during packing: " + source.path);
++                require_reserve(0, "after fault-in");
++            }
++            if ((li + 1) % 8 == 0 || li + 1 == layout_.layers.size()) {
++                fprintf(stderr, "[K31-COLD-STORE] populated_layers=%zu/%zu seconds=%.3f\n", li + 1,
++                        layout_.layers.size(), std::chrono::duration<double>(Clock::now() - start).count());
++            }
++        }
++    }
++
++    bool try_persistent(const Options& options, const std::string& identity, const Sources& sources) {
++        using namespace cold_store_detail;
++        struct statfs fs{};
++        if (statfs(options.backing_directory.c_str(), &fs) || access(options.backing_directory.c_str(), W_OK | X_OK)) return false;
++        const bool huge = fs.f_type == HUGETLBFS_MAGIC;
++        if ((!huge && fs.f_type != TMPFS_MAGIC) || (huge && size_t(fs.f_bsize) != alignment)) return false;
++        const auto path = options.backing_directory / "strata616.cold";
++        const auto seal = options.manifest.string() + ".seal";
++        const auto layout_digest = digest_hex(k31vault::SHA256::hash(identity.data(), identity.size()));
++        const std::string backing = huge ? "hugetlbfs" : "tmpfs";
++        {
++            const File file(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
++            if (file.fd >= 0) {
++                struct stat st{};
++                if (!fstat(file.fd, &st) && S_ISREG(st.st_mode) &&
++                    uint64_t(st.st_size) == layout_.mapping_bytes && read_seal(seal) == layout_digest + " " + inode_stamp(st)) {
++                    require_reserve(0, "persistent reuse");
++                    try { mapping_.map(layout_.mapping_bytes, file.fd, huge); }
++                    catch (const std::system_error&) { return false; }
++                    backing_ = backing;
++                    reused_ = true;
++                    return true;
++                }
++            }
++        }
++        struct statvfs space{};
++        if (statvfs(options.backing_directory.c_str(), &space)) return false;
++        if ((!huge || space.f_blocks) && space.f_bavail < layout_.mapping_bytes / space.f_frsize) return false;
++        if (huge) {
++            uint64_t free = 0, reserved = 0;
++            std::ifstream("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages") >> free;
++            std::ifstream("/sys/kernel/mm/hugepages/hugepages-2048kB/resv_hugepages") >> reserved;
++            if (free < reserved || free - reserved < layout_.mapping_bytes / alignment) return false;
++        }
++        require_reserve(huge ? 0 : layout_.mapping_bytes, "new persistent backing");
++        TemporaryFile temp(path);
++        if (temp.file.fd < 0 || ftruncate(temp.file.fd, off_t(layout_.mapping_bytes))) return false;
++        // Reserve the backing blocks before touching shared pages. A sparse
++        // tmpfs mapping whose mount fills would otherwise deliver SIGBUS.
++        if (fallocate(temp.file.fd, 0, 0, off_t(layout_.mapping_bytes))) {
++            fprintf(stderr, "[K31-COLD-STORE] %s reserve failed (%s); using anonymous THP\n",
++                    backing.c_str(), std::strerror(errno));
++            return false;
++        }
++        try { mapping_.map(layout_.mapping_bytes, temp.file.fd, huge); }
++        catch (const std::system_error&) { return false; }
++        populate(sources, true);
++        if (msync(mapping_.base, mapping_.bytes, MS_SYNC) || fsync(temp.file.fd)) throw os_error("sync packed cold store");
++        temp.publish(path);
++        write_atomic(seal, layout_digest + " " + inode_stamp(file_stat(temp.file.fd, path.string())) + "\n");
++        backing_ = backing;
++        return true;
++    }
++
++#ifdef __CUDACC__
++    static void check_cuda(cudaError_t result, const std::string& operation) {
++        if (result != cudaSuccess) throw std::runtime_error(operation + ": " + cudaGetErrorString(result));
++    }
++    void unregister_devices() noexcept {
++        if (pinned_.empty()) return;
++        cudaSetDevice(0);
++        for (auto p = pinned_.rbegin(); p != pinned_.rend(); ++p) {
++            const auto result = cudaHostUnregister(*p);
++            if (result != cudaSuccess) fprintf(stderr, "[K31-COLD-REGISTER] unregister failed: %s\n", cudaGetErrorString(result));
++        }
++        pinned_.clear();
++        registration_bytes_ = 0;
++        for (auto& pointers : device_regions_) pointers.fill(nullptr);
++    }
++#endif
++};
++}
+--- /dev/null
++++ b/k31_hybrid_engine/speedfirst_state_vault.hpp
+@@ -0,0 +1,436 @@
++#pragma once
++// K31VLT01: bounded-memory, little-endian checkpoint codec. No CUDA dependency.
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cerrno>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <exception>
++#include <fcntl.h>
++#include <functional>
++#include <limits>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++#include <sys/stat.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++#if defined(__x86_64__)
++#include <immintrin.h>
++#endif
++
++namespace k31vault {
++constexpr size_t header_bytes = 128, entry_bytes = 64, chunk_bytes = 1u << 20;
++inline void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); }
++inline uint64_t add(uint64_t a, uint64_t b) {
++    require(b <= std::numeric_limits<uint64_t>::max()-a, "size overflow"); return a+b;
++}
++inline uint64_t get(const uint8_t* p, unsigned n) {
++    uint64_t x=0; for (unsigned i=0;i<n;++i) x |= uint64_t(p[i]) << (8*i); return x;
++}
++inline void put(uint8_t* p, uint64_t x, unsigned n) {
++    for (unsigned i=0;i<n;++i) p[i]=uint8_t(x >> (8*i));
++}
++class SHA256 {
++    uint32_t h_[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
++    uint8_t block_[64]{}; uint64_t bytes_=0; size_t used_=0;
++    static constexpr uint32_t k[64] = {
++        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
++        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
++        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
++        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
++        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
++        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
++        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
++        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
++    };
++
++    static uint32_t rr(uint32_t x,unsigned n) { return (x>>n)|(x<<(32-n)); }
++    void compress_scalar(const uint8_t* p) {
++        uint32_t w[64];
++        for (int i=0;i<16;++i) w[i]=(uint32_t(p[4*i])<<24)|(uint32_t(p[4*i+1])<<16)|(uint32_t(p[4*i+2])<<8)|p[4*i+3];
++        for (int i=16;i<64;++i) {
++            uint32_t a=w[i-15],b=w[i-2];
++            w[i]=w[i-16]+(rr(a,7)^rr(a,18)^(a>>3))+w[i-7]+(rr(b,17)^rr(b,19)^(b>>10));
++        }
++        uint32_t a=h_[0],b=h_[1],c=h_[2],d=h_[3],e=h_[4],f=h_[5],g=h_[6],h=h_[7];
++        for (int i=0;i<64;++i) {
++            uint32_t t=h+(rr(e,6)^rr(e,11)^rr(e,25))+((e&f)^(~e&g))+k[i]+w[i];
++            uint32_t u=(rr(a,2)^rr(a,13)^rr(a,22))+((a&b)^(a&c)^(b&c));
++            h=g;g=f;f=e;e=d+t;d=c;c=b;b=a;a=t+u;
++        }
++        h_[0]+=a;h_[1]+=b;h_[2]+=c;h_[3]+=d;h_[4]+=e;h_[5]+=f;h_[6]+=g;h_[7]+=h;
++    }
++
++#if defined(__x86_64__)
++    __attribute__((target("sha,ssse3,sse4.1")))
++    void compress_sha_ni(const uint8_t* data,size_t blocks) {
++        const auto byte_order = _mm_set_epi8(12,13,14,15,8,9,10,11,4,5,6,7,0,1,2,3);
++        // SHA256RNDS2 uses ABEF and CDGH state vectors instead of ABCD and EFGH.
++        auto abcd = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h_)),0xb1);
++        auto efgh = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h_+4)),0x1b);
++        auto abef = _mm_alignr_epi8(abcd,efgh,8);
++        auto cdgh = _mm_blend_epi16(efgh,abcd,0xf0);
++        while (blocks--) {
++            const auto previous_abef = abef;
++            const auto previous_cdgh = cdgh;
++            __m128i words[4];
++            for (size_t i=0;i<4;++i) {
++                words[i] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data+16*i)),byte_order);
++            }
++            for (size_t round=0;round<16;++round) {
++                const auto i = round%4;
++                if (round>=4) {
++                    // The instructions supply the two sigma terms. Align the
++                    // prior vectors to add W[t-7] between those operations.
++                    const auto first = _mm_sha256msg1_epu32(words[i],words[(i+1)%4]);
++                    const auto seven_back = _mm_alignr_epi8(words[(i+3)%4],words[(i+2)%4],4);
++                    words[i] = _mm_sha256msg2_epu32(_mm_add_epi32(first,seven_back),words[(i+3)%4]);
++                }
++                const auto constants = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k+4*round));
++                const auto schedule = _mm_add_epi32(words[i],constants);
++                cdgh = _mm_sha256rnds2_epu32(cdgh,abef,schedule);
++                abef = _mm_sha256rnds2_epu32(abef,cdgh,_mm_shuffle_epi32(schedule,0x0e));
++            }
++            abef = _mm_add_epi32(abef,previous_abef);
++            cdgh = _mm_add_epi32(cdgh,previous_cdgh);
++            data += sizeof(block_);
++        }
++        abef = _mm_shuffle_epi32(abef,0x1b);
++        cdgh = _mm_shuffle_epi32(cdgh,0xb1);
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(h_),_mm_blend_epi16(abef,cdgh,0xf0));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(h_+4),_mm_alignr_epi8(cdgh,abef,8));
++    }
++#endif
++
++    void compress_blocks(const uint8_t* data,size_t blocks) {
++#if defined(__x86_64__)
++        if (__builtin_cpu_supports("sha") && __builtin_cpu_supports("ssse3") && __builtin_cpu_supports("sse4.1")) {
++            compress_sha_ni(data,blocks);
++            return;
++        }
++#endif
++        for (size_t i=0;i<blocks;++i) compress_scalar(data+i*sizeof(block_));
++    }
++
++public:
++    void update(const void* data,size_t n) {
++        auto p=static_cast<const uint8_t*>(data); bytes_+=n;
++        if (used_ && n) {
++            const size_t take=std::min(n,sizeof(block_)-used_);
++            std::memcpy(block_+used_,p,take);
++            used_+=take;p+=take;n-=take;
++            if (used_==sizeof(block_)) { compress_blocks(block_,1);used_=0; }
++        }
++        if (n>=sizeof(block_)) {
++            const auto blocks=n/sizeof(block_);
++            compress_blocks(p,blocks);
++            p+=blocks*sizeof(block_);n-=blocks*sizeof(block_);
++        }
++        if (n) {
++            std::memcpy(block_,p,n);
++            used_=n;
++        }
++    }
++    std::array<uint8_t,32> finish() {
++        const uint64_t bits=bytes_*8;
++        bytes_+=sizeof(block_)-used_+(used_>=56 ? sizeof(block_) : 0);
++        block_[used_++]=0x80;
++        if (used_>56) {
++            std::fill(block_+used_,block_+sizeof(block_),uint8_t(0));
++            compress_blocks(block_,1);
++            used_=0;
++        }
++        std::fill(block_+used_,block_+56,uint8_t(0));
++        for (int i=0;i<8;++i) block_[63-i]=uint8_t(bits>>(i*8));
++        compress_blocks(block_,1);
++        used_=0;
++        std::array<uint8_t,32> out{};
++        for(int i=0;i<8;++i)for(int j=0;j<4;++j)out[4*i+j]=uint8_t(h_[i]>>(24-8*j));
++        return out;
++    }
++    static std::array<uint8_t,32> hash(const void* p,size_t n) { SHA256 s;s.update(p,n);return s.finish(); }
++};
++inline uint32_t crc32c_portable(const uint8_t* p,size_t n,uint32_t prior=0) {
++    static const auto table=[] { std::array<uint32_t,256> t{};for(unsigned i=0;i<256;++i){uint32_t c=i;
++        for(int j=0;j<8;++j){c=(c>>1)^((c&1)?0x82f63b78u:0);}t[i]=c;}return t;}();
++    uint32_t c=~prior;while(n--)c=table[(c^*p++)&255]^(c>>8);return ~c;
++}
++#if defined(__x86_64__)
++__attribute__((target("sse4.2"))) inline uint32_t crc32c_hw(const uint8_t* p,size_t n,uint32_t prior) {
++    uint64_t c=uint32_t(~prior);while(n>=8){uint64_t x;std::memcpy(&x,p,8);c=_mm_crc32_u64(c,x);p+=8;n-=8;}
++    while(n--){c=_mm_crc32_u8(uint32_t(c),*p++);}return ~uint32_t(c);
++}
++#endif
++inline uint32_t crc32c(const uint8_t* p,size_t n,uint32_t prior=0) {
++#if defined(__x86_64__)
++    if(__builtin_cpu_supports("sse4.2"))return crc32c_hw(p,n,prior);
++#endif
++    return crc32c_portable(p,n,prior);
++}
++inline uint32_t gf2_matrix_times(const uint32_t* mat, uint32_t vec) {
++    uint32_t sum = 0;
++    while (vec) {
++        if (vec & 1u) sum ^= *mat;
++        vec >>= 1;
++        ++mat;
++    }
++    return sum;
++}
++inline void gf2_matrix_square(uint32_t* square, const uint32_t* mat) {
++    for (int n = 0; n < 32; ++n) square[n] = gf2_matrix_times(mat, mat[n]);
++}
++inline uint32_t crc32c_combine(uint32_t crc1, uint32_t crc2, uint64_t len2) {
++    if (len2 == 0) return crc1;
++    uint32_t even[32], odd[32];
++    odd[0] = 0x82f63b78u;
++    uint32_t row = 1;
++    for (int n = 1; n < 32; ++n) {
++        odd[n] = row;
++        row <<= 1;
++    }
++    gf2_matrix_square(even, odd);
++    gf2_matrix_square(odd, even);
++    do {
++        gf2_matrix_square(even, odd);
++        if (len2 & 1u) crc1 = gf2_matrix_times(even, crc1);
++        len2 >>= 1;
++        if (len2 == 0) break;
++        gf2_matrix_square(odd, even);
++        if (len2 & 1u) crc1 = gf2_matrix_times(odd, crc1);
++        len2 >>= 1;
++    } while (len2 != 0);
++    return crc1 ^ crc2;
++}
++struct Section {
++    std::string name; uint32_t rank=0,layer=0,dtype=0;uint64_t size=0;
++    bool operator==(const Section& s)const{return name==s.name&&rank==s.rank&&layer==s.layer&&dtype==s.dtype&&size==s.size;}
++};
++inline void validate(const Section& s) {
++    require(!s.name.empty()&&s.name.size()<32&&s.dtype<5&&s.size<=(1ull<<63),"invalid section");
++    for(char c:s.name)require((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='.'||c=='-',"invalid name");
++}
++inline std::vector<uint8_t> manifest(const std::vector<Section>& ss) {
++    require(!ss.empty()&&ss.size()<=65536,"invalid section count");
++    std::vector<uint8_t> m(ss.size()*entry_bytes,0);uint64_t off=0;
++    for(size_t i=0;i<ss.size();++i) {
++        auto& s=ss[i];validate(s);
++        for(size_t j=0;j<i;++j)require(s.name!=ss[j].name||s.rank!=ss[j].rank||s.layer!=ss[j].layer,"duplicate section");
++        auto p=m.data()+i*entry_bytes;std::memcpy(p,s.name.data(),s.name.size());
++        put(p+32,s.rank,4);put(p+36,s.layer,4);put(p+40,s.dtype,4);put(p+48,s.size,8);put(p+56,off,8);off=add(off,s.size);
++    }return m;
++}
++inline uint64_t file_size(const std::vector<Section>& ss) {
++    uint64_t n=add(header_bytes,manifest(ss).size());for(auto& s:ss)n=add(n,s.size);return n;
++}
++class Fd {
++public:int fd;
++    explicit Fd(int f):fd(f){require(f>=0,"checkpoint open failed");}
++    ~Fd(){if(fd>=0)::close(fd);}Fd(const Fd&)=delete;Fd& operator=(const Fd&)=delete;
++};
++inline void io(int fd,void* ptr,size_t n,uint64_t off,bool writing) {
++    auto p=static_cast<uint8_t*>(ptr);
++    while(n){ssize_t r=writing ? ::pwrite(fd,p,n,off) : ::pread(fd,p,n,off);
++        if(r<0&&errno==EINTR){continue;}require(r>0,"checkpoint short I/O");p+=r;n-=size_t(r);off+=uint64_t(r);}
++}
++using Read = std::function<void(size_t,uint64_t,void*,size_t)>;
++using Write = std::function<void(size_t,uint64_t,const void*,size_t)>;
++inline uint64_t save(const std::string& path,const std::vector<Section>& ss,uint64_t prefix,uint64_t cap,const Read& read) {
++    require(prefix<=(1ull<<63),"invalid prefix");auto m=manifest(ss);uint64_t size=file_size(ss);require(size<=cap,"byte cap exceeded");
++    Fd fd(::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600));
++    try {
++        std::array<uint8_t,header_bytes> h{};io(fd.fd,h.data(),h.size(),0,true);io(fd.fd,m.data(),m.size(),header_bytes,true);
++        SHA256 sha;sha.update(m.data(),m.size());uint32_t crc=crc32c(m.data(),m.size());
++        std::vector<uint8_t> buffer(chunk_bytes);uint64_t out=header_bytes+m.size();
++        for(size_t i=0;i<ss.size();++i)for(uint64_t off=0;off<ss[i].size;){
++            size_t n=size_t(std::min<uint64_t>(buffer.size(),ss[i].size-off));read(i,off,buffer.data(),n);
++            sha.update(buffer.data(),n);crc=crc32c(buffer.data(),n,crc);io(fd.fd,buffer.data(),n,out,true);off+=n;out+=n;
++        }
++        std::memcpy(h.data(),"K31VLT01",8);put(h.data()+8,1,4);put(h.data()+12,header_bytes,4);
++        put(h.data()+16,m.size(),8);put(h.data()+24,size-header_bytes-m.size(),8);put(h.data()+32,ss.size(),4);
++        put(h.data()+40,prefix,8);put(h.data()+48,crc,4);auto body=sha.finish();std::memcpy(h.data()+56,body.data(),32);
++        auto hs=SHA256::hash(h.data(),h.size());std::memcpy(h.data()+88,hs.data(),32);io(fd.fd,h.data(),h.size(),0,true);
++        require(::fsync(fd.fd)==0,"checkpoint fsync failed");return size;
++    }catch(...){::unlink(path.c_str());throw;}
++}
++struct Inspection {
++    uint64_t prefix=0,payload_start=0,size=0;
++    std::vector<Section> sections;
++    std::vector<uint64_t> offsets;
++    SHA256 sha_after_manifest;
++    uint32_t crc_after_manifest=0, body_crc=0;
++    std::array<uint8_t,32> body_sha{};
++};
++inline Inspection inspect_structure_fd(int fd,uint64_t cap,const std::vector<Section>* expected=nullptr) {
++    struct stat st{};require(::fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>=128&&uint64_t(st.st_size)<=cap,"invalid file length");
++    std::array<uint8_t,header_bytes> h{};io(fd,h.data(),h.size(),0,false);
++    require(std::memcmp(h.data(),"K31VLT01",8)==0&&get(h.data()+8,4)==1&&get(h.data()+12,4)==128,"invalid header");
++    uint64_t ms=get(h.data()+16,8),ps=get(h.data()+24,8),count=get(h.data()+32,4);
++    require(count>0&&count<=65536&&ms==count*64&&add(add(128,ms),ps)==uint64_t(st.st_size),"invalid sizes");
++    require(get(h.data()+36,4)==0&&get(h.data()+52,4)==0&&get(h.data()+120,8)==0&&get(h.data()+40,8)<=(1ull<<63),"unsupported header flags");
++    std::array<uint8_t,32> hs{};std::memcpy(hs.data(),h.data()+88,32);std::memset(h.data()+88,0,32);
++    require(SHA256::hash(h.data(),h.size())==hs,"header SHA256 mismatch");
++    std::vector<uint8_t> m(ms);io(fd,m.data(),m.size(),128,false);
++    Inspection out;out.prefix=get(h.data()+40,8);out.payload_start=128+ms;out.size=st.st_size;
++    uint64_t end=0;
++    for(size_t i=0;i<count;++i){auto p=m.data()+i*64;size_t len=0;while(len<32&&p[len])++len;require(len<32,"invalid name");
++        for(size_t j=len;j<32;++j)require(p[j]==0,"noncanonical name");
++        Section s{std::string(reinterpret_cast<char*>(p),len),uint32_t(get(p+32,4)),uint32_t(get(p+36,4)),uint32_t(get(p+40,4)),get(p+48,8)};
++        require(get(p+44,4)==0&&get(p+56,8)==end&&s.size<=ps-end,"invalid manifest");
++        out.offsets.push_back(end);out.sections.push_back(s);end=add(end,s.size);
++    }
++    require(end==ps&&manifest(out.sections)==m,"invalid section coverage");
++    if(expected)require(*expected==out.sections,"checkpoint layout mismatch");
++    out.sha_after_manifest.update(m.data(),m.size());
++    out.crc_after_manifest=crc32c(m.data(),m.size());
++    out.body_crc=uint32_t(get(h.data()+48,4));
++    std::memcpy(out.body_sha.data(),h.data()+56,out.body_sha.size());
++    return out;
++}
++inline Inspection inspect_fd(int fd,uint64_t cap,const std::vector<Section>* expected=nullptr) {
++    auto out=inspect_structure_fd(fd,cap,expected);
++    auto sha=out.sha_after_manifest;
++    auto crc=out.crc_after_manifest;
++    std::vector<uint8_t> buf(chunk_bytes);
++    for(uint64_t off=out.payload_start;off<out.size;){size_t n=size_t(std::min<uint64_t>(buf.size(),out.size-off));
++        io(fd,buf.data(),n,off,false);sha.update(buf.data(),n);crc=crc32c(buf.data(),n,crc);off+=n;}
++    require(crc==out.body_crc&&sha.finish()==out.body_sha,"body integrity mismatch");
++    return out;
++}
++inline Inspection inspect(const std::string& path,uint64_t cap,const std::vector<Section>* expected=nullptr){
++    Fd fd(::open(path.c_str(),O_RDONLY|O_NOFOLLOW));return inspect_fd(fd.fd,cap,expected);
++}
++// Caller holds an engine slot mutex. A failed writer must invalidate/reset the
++// slot using abort_restore; no request may observe partially restored state.
++inline void restore_payload(int fd,const Inspection& info,const Write& write,bool verify_during_restore=false) {
++    const uint64_t total_payload = info.size > info.payload_start ? (info.size - info.payload_start) : 0;
++    if (verify_during_restore && total_payload > (64ULL << 20) && !std::getenv("K31_VAULT_STRICT_SHA")) {
++        constexpr size_t block_bytes = 4ULL << 20;
++        constexpr size_t num_slots = 32;
++        constexpr size_t num_workers = 8;
++        const size_t num_blocks = size_t((total_payload + block_bytes - 1) / block_bytes);
++
++        std::vector<std::vector<uint8_t>> bufs(num_slots);
++        for (auto& b : bufs) b.resize(block_bytes);
++        std::vector<size_t> slot_len(num_slots, 0);
++        std::vector<uint32_t> slot_crc(num_slots, 0);
++        std::vector<int64_t> slot_ready(num_slots, -1);
++        std::vector<int64_t> slot_consumed(num_slots, -1);
++
++        std::mutex mu;
++        std::condition_variable cv_worker, cv_consumer;
++        std::atomic<size_t> next_block{0};
++        std::atomic<bool> failed{false};
++        std::exception_ptr first_err;
++
++        auto worker_fn = [&]() {
++            try {
++                while (!failed.load(std::memory_order_acquire)) {
++                    const size_t b = next_block.fetch_add(1, std::memory_order_relaxed);
++                    if (b >= num_blocks) break;
++                    const size_t slot = b % num_slots;
++                    {
++                        std::unique_lock<std::mutex> lk(mu);
++                        cv_worker.wait(lk, [&]() {
++                            return failed.load(std::memory_order_acquire) ||
++                                   slot_consumed[slot] + int64_t(num_slots) >= int64_t(b);
++                        });
++                        if (failed.load(std::memory_order_acquire)) break;
++                    }
++                    const uint64_t rel_off = uint64_t(b) * block_bytes;
++                    const size_t n = size_t(std::min<uint64_t>(block_bytes, total_payload - rel_off));
++                    io(fd, bufs[slot].data(), n, info.payload_start + rel_off, false);
++                    const uint32_t c = crc32c(bufs[slot].data(), n, 0);
++                    {
++                        std::lock_guard<std::mutex> lk(mu);
++                        slot_len[slot] = n;
++                        slot_crc[slot] = c;
++                        slot_ready[slot] = int64_t(b);
++                    }
++                    cv_consumer.notify_one();
++                }
++            } catch (...) {
++                std::lock_guard<std::mutex> lk(mu);
++                if (!first_err) first_err = std::current_exception();
++                failed.store(true, std::memory_order_release);
++                cv_worker.notify_all();
++                cv_consumer.notify_all();
++            }
++        };
++
++        std::vector<std::thread> workers;
++        workers.reserve(num_workers);
++        for (size_t t = 0; t < num_workers; ++t) workers.emplace_back(worker_fn);
++
++        uint32_t crc = info.crc_after_manifest;
++        size_t sec_idx = 0;
++        uint64_t sec_off = 0;
++        std::exception_ptr consumer_err;
++        try {
++            for (size_t b = 0; b < num_blocks; ++b) {
++                const size_t slot = b % num_slots;
++                {
++                    std::unique_lock<std::mutex> lk(mu);
++                    cv_consumer.wait(lk, [&]() {
++                        return failed.load(std::memory_order_acquire) || slot_ready[slot] == int64_t(b);
++                    });
++                    if (failed.load(std::memory_order_acquire)) break;
++                }
++                const size_t n = slot_len[slot];
++                crc = crc32c_combine(crc, slot_crc[slot], n);
++                size_t pos = 0;
++                while (pos < n) {
++                    while (sec_idx < info.sections.size() && sec_off >= info.sections[sec_idx].size) {
++                        ++sec_idx;
++                        sec_off = 0;
++                    }
++                    require(sec_idx < info.sections.size(), "section cursor overflow");
++                    const size_t take = size_t(std::min<uint64_t>(n - pos, info.sections[sec_idx].size - sec_off));
++                    write(sec_idx, sec_off, bufs[slot].data() + pos, take);
++                    pos += take;
++                    sec_off += take;
++                }
++                {
++                    std::lock_guard<std::mutex> lk(mu);
++                    slot_consumed[slot] = int64_t(b);
++                }
++                cv_worker.notify_all();
++            }
++        } catch (...) {
++            consumer_err = std::current_exception();
++            failed.store(true, std::memory_order_release);
++            cv_worker.notify_all();
++        }
++        for (auto& w : workers) w.join();
++        if (first_err) std::rethrow_exception(first_err);
++        if (consumer_err) std::rethrow_exception(consumer_err);
++        require(crc == info.body_crc, "body integrity mismatch");
++        return;
++    }
++
++    std::vector<uint8_t> buf(chunk_bytes);
++    auto sha=info.sha_after_manifest;
++    auto crc=info.crc_after_manifest;
++    for(size_t i=0;i<info.sections.size();++i)for(uint64_t off=0;off<info.sections[i].size;){
++        size_t n=size_t(std::min<uint64_t>(buf.size(),info.sections[i].size-off));
++        io(fd,buf.data(),n,info.payload_start+info.offsets[i]+off,false);
++        if (verify_during_restore) {
++            sha.update(buf.data(),n);
++            crc=crc32c(buf.data(),n,crc);
++        }
++        write(i,off,buf.data(),n);
++        off+=n;
++    }
++    if (verify_during_restore) require(crc==info.body_crc&&sha.finish()==info.body_sha,"body integrity mismatch");
++}
++inline Inspection restore(const std::string& path,uint64_t cap,const std::vector<Section>& expected,
++                          const Write& write,const std::function<void()>& abort_restore) {
++    Fd fd(::open(path.c_str(),O_RDONLY|O_NOFOLLOW));auto info=inspect_fd(fd.fd,cap,&expected);
++    try {restore_payload(fd.fd,info,write);
++    }catch(...){abort_restore();throw;}return info;
++}
++} // namespace k31vault

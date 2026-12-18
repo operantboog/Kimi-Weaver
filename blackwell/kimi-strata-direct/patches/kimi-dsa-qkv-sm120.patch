@@ -1,0 +1,10 @@
+--- a/ggml/src/ggml-cuda/k31_dsa_qkv_stitch.cuh
++++ b/ggml/src/ggml-cuda/k31_dsa_qkv_stitch.cuh
+@@ -27,5 +27,6 @@
+         if (!submit || !selected() || ggml_cuda_fusion_disabled() ||
+             ggml_cuda_kda_6proj_probe_config().enabled || !ctx.stream_context().concurrent_events.empty() ||
+-            ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_AMPERE_GA10X) return;
++            !(ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X ||
++              ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_BLACKWELL)) return;
+         auto device = ggml_backend_cuda_buffer_type(ctx.device);
+         Plan match;

@@ -1,0 +1,742 @@
+--- a/kimi-strata-direct/csrc/k31_strata_backend.cu
++++ b/kimi-strata-direct/csrc/k31_strata_backend.cu
+@@ -8,6 +8,7 @@
+ #include "iq2_xxs_tables.cuh"
+ #include "k31_prefill_3tier_csr.cuh"
+ #include "k31_mixed_arena.h"
++#include "k31_strata_fable.hpp"
+ #include "ggml.h"
+ #include "ggml-backend.h"
+ 
+@@ -2221,9 +2222,10 @@
+     }
+ 
+     void check_direct_vram(bool registered) const {
+-        constexpr size_t mib = 1ull << 20;
+-        constexpr size_t pte_reserve = 800 * mib;
+         const char* phase = registered ? "registered" : "admission";
++        const char* display = std::getenv("K31_GPU_HEADLESS");
++        const bool headless = fable_k1_ && display && std::strcmp(display, "1") == 0 &&
++            std::getenv("K31_GPU_TEARDOWN_MARKER");
+         int previous_device = 0;
+         const auto check_cuda = [](cudaError_t result, const char* operation) {
+             if (result != cudaSuccess)
+@@ -2233,8 +2235,7 @@
+         try {
+             for (const auto& gpu : gpus_) {
+                 size_t free = 0, total = 0;
+-                const size_t floor = (gpu.dev_id == 0 ? 1800u : 512u) * mib;
+-                const size_t required = floor + (registered ? 0 : pte_reserve);
++                const size_t required = k31_strata_fable::minimum_free(gpu.dev_id, headless, registered);
+                 check_cuda(cudaSetDevice(gpu.dev_id), "set device for Strata direct VRAM check");
+                 check_cuda(cudaMemGetInfo(&free, &total), "Strata direct free device memory");
+                 fprintf(stderr, "[K31-Strata DIRECT VRAM] phase=%s rank=%d free_bytes=%zu required_bytes=%zu\n",
+@@ -2262,6 +2263,8 @@
+         check_direct_vram(false);
+         auto layout = DirectStore::make_layout(direct_sources_);
+         const size_t bytes = layout.mapping_bytes;
++        if (fable_k1_ && layout.payload_bytes > k31_strata_fable::max_cold_payload)
++            throw std::runtime_error("Strata direct store payload exceeds 418 GiB");
+         const size_t frozen = size_t(K31_MOE_LAYERS) * 616 - layout.payload_bytes / K31_EXP_BYTES;
+         fprintf(stderr, "[K31-Strata DIRECT PLAN] full_seed_plan=%d frozen_full=%zu packed_bytes=%zu available_bytes=%zu\n",
+                 int(direct_full_seed_plan()), frozen, bytes, k31_host_budget::read().available);
+@@ -3193,7 +3196,7 @@
+                                &top, &batch_cold, &tok_cold, &hot, &diagnostics);
+             if (n >= 1 && thr >= 4 && thr <= max_cpu_threads_) cpu_threads_ = thr;
+             if (n >= 2) cpu_share_ = std::clamp(csh, 0.0f, 1.0f);
+-            if (n >= 3) route_prior_ = std::max(0.0f, rp);
++            if (n >= 3) route_prior_ = k31_strata_fable::route_prior(rp, fable_k1_);
+             if (n >= 4) tail_skip_min_k_ = std::clamp(tmin, 1, 32);
+             if (n >= 5) tail_skip_max_frac_ = std::clamp(tmax, 0.0f, 0.5f);
+             if (n >= 6) auto_share_ = (auto_s != 0);
+@@ -3259,6 +3262,31 @@
+                     ? prefill_prior : env_prefill_prior();
+             }
+             std::fclose(mfp);
++        }
++    }
++
++    void apply_fable_decode_phase() {
++        if (fable_phase_file_.empty()) return;
++        char value[24] = {};
++        if (FILE* fp = std::fopen(fable_phase_file_.c_str(), "r")) {
++            const int read = std::fscanf(fp, "%23s", value);
++            std::fclose(fp);
++            if (read != 1) return;
++        }
++        const auto phase = k31_strata_fable::decode_phase(value);
++        if (phase.name.empty()) return;
++        route_prior_ = phase.prior;
++        decode_top_k_ = phase.top_k;
++        max_cold_experts_ = phase.max_cold;
++        max_cold_per_tok_ = phase.max_cold_per_token;
++        hot_partial_ = phase.partial;
++        std::copy(phase.early_stripes.begin(), phase.early_stripes.end(), matry_sched_);
++        if (fable_phase_name_ != phase.name) {
++            fable_phase_name_ = phase.name;
++            fprintf(stderr, "[STRATA-FABLE-PHASE] mode=%s prior=%.4f top_k=%d cold_max=%d "
++                            "cold_per_token=%d partial=%d prefill_common=1 arena_common=1\n",
++                    fable_phase_name_.data(), route_prior_, decode_top_k_, max_cold_experts_,
++                    max_cold_per_tok_, int(hot_partial_));
+         }
+     }
+ 
+@@ -3478,7 +3506,10 @@
+         auto t_start = std::chrono::steady_clock::now();
+ 
+         const int il = args.il;
+-        if (il == 1 && seq_tok_offset == 0) reload_live_knobs();
++        if (il == 1 && seq_tok_offset == 0) {
++            reload_live_knobs();
++            if (args.abi_magic != K31_STRATA_ABI_MAGIC_V12_PROMPT) apply_fable_decode_phase();
++        }
+ 
+         const int  E = args.n_expert;
+         const int  K = args.n_expert_used;
+@@ -3491,6 +3522,10 @@
+         int   requested_width[K31_MAX_EXPS][K31_MAX_TOK];
+         const bool prompt = args.abi_magic == K31_STRATA_ABI_MAGIC_V12_PROMPT;
+         const bool trace = seq_tok_offset == 0 && begin_demand_trace(il, prompt);
++        const bool stage_trace = fable_stage_trace_ && n_gpus_ > 0 && !prompt && seq_tok_offset == 0;
++        const bool time_events = trace || stage_trace;
++        float min_prior = std::numeric_limits<float>::max();
++        float max_prior = 0.0f;
+         uint64_t route_hash = UINT64_C(14695981039346656037);
+         force_exact |= force_exact_decode_ && !prompt;
+         const bool partial = lstate.matryoshka_12s && (hot_partial_ || match_request_width_) &&
+@@ -3559,6 +3594,10 @@
+             const float eff_prior = prompt
+                 ? (!force_exact && !loop_exact_alarm_ ? prefill_prior_ : 0.0f)
+                 : (approx_decode ? route_prior_ : 0.0f);
++            if (stage_trace) {
++                min_prior = std::min(min_prior, eff_prior);
++                max_prior = std::max(max_prior, eff_prior);
++            }
+ 
+             int e = 0;
+             for (; !prompt && !force_exact && e + 8 <= E; e += 8) {
+@@ -4149,7 +4188,7 @@
+             flush_dma_gather(batch, ctx.dma_stream, dma_stats());
+         };
+ 
+-        if (trace) {
++        if (time_events) {
+             for (int g = 0; g < n_gpus_; ++g) {
+                 if (gpu_hot[g].empty() && gpu_cold[g].empty()) continue;
+                 auto& ctx = gpus_[g];
+@@ -4158,7 +4197,7 @@
+                 K31_CUDA_CHECK(cudaStreamWaitEvent(ctx.dma_stream, ctx.ev_trace_begin, 0));
+             }
+         }
+-        const bool time_transfer = prof_enabled_ || trace;
++        const bool time_transfer = prof_enabled_ || time_events;
+         // Submit the first copy wave on every rank before enqueuing any rank's
+         // compute kernels. Independent copy engines can start together.
+         for (int g = 0; g < n_gpus_; ++g) {
+@@ -4239,7 +4278,7 @@
+                 }
+             }
+ 
+-            if (trace) K31_CUDA_CHECK(cudaEventRecord(ctx.ev_trace_hot, ctx.hot_stream));
++            if (time_events) K31_CUDA_CHECK(cudaEventRecord(ctx.ev_trace_hot, ctx.hot_stream));
+             if (n_cold > 0) {
+                 if (n_hot > 0) {
+                     K31_CUDA_CHECK(cudaEventRecord(ctx.ev_hot_done, ctx.hot_stream));
+@@ -4377,10 +4416,13 @@
+                     prof_h2d_bytes_[g] += stage_bytes[g];
+                 }
+             }
+-            if (trace) {
++            if (time_events) {
+                 const auto& ctx = gpus_[g];
+                 K31_CUDA_CHECK(cudaEventElapsedTime(&trace_finish_ms[g], ctx.ev_trace_begin, ctx.ev_done));
+                 K31_CUDA_CHECK(cudaEventElapsedTime(&trace_hot_ms[g], ctx.ev_trace_begin, ctx.ev_trace_hot));
++            }
++            if (trace) {
++                const auto& ctx = gpus_[g];
+                 for (const auto& hot : gpu_hot[g]) {
+                     const int u = hot.u_idx;
+                     const int width = partial || ctx.slot_width(hot.slot) < 12 ? uniq_stripes[u] : 12;
+@@ -4407,6 +4449,30 @@
+         if (trace) {
+             for (int u : cpu_u_list) trace_demand(il, 0, prompt, uniq_exps[u], -1, uniq_stripes[u], 0, 0);
+             trace_block(il, 0, prompt, route_hash, cpu_exec_us, trace_finish_ms, trace_copy_ms, trace_hot_ms);
++        }
++        if (stage_trace) {
++            using Clock = std::chrono::steady_clock;
++            using Ms = std::chrono::duration<double, std::milli>;
++            thread_local Clock::time_point step_start;
++            thread_local k31_strata_fable::TargetStages step;
++            if (il == 1) {
++                step = {};
++                step_start = t_start - std::chrono::duration_cast<Clock::duration>(Ms(in_wait_us / 1000.0));
++            }
++            if (step.layers == il - 1) {
++                step.add(Ms(t_end - t_route).count(), Ms(t_route - t_start).count(),
++                    *std::max_element(trace_hot_ms, trace_hot_ms + n_gpus_),
++                    *std::max_element(trace_copy_ms, trace_copy_ms + n_gpus_), min_prior, max_prior);
++                if (il == K31_MOE_LAYERS) {
++                    step.span_ms = Ms(t_end - step_start).count();
++                    fprintf(stderr, "[STRATA-FABLE-TARGET] rows=%d layers=%d span_ms=%.3f dense_shared_io_ms=%.3f "
++                                    "router_plan_ms=%.3f hot_moe_attributed_ms=%.3f cold_compute_attributed_ms=%.3f "
++                                    "copy_overlapped_ms=%.3f prior_min=%.4f prior_max=%.4f\n",
++                            n_tok, step.layers, step.span_ms, step.outside_routed_moe_ms(),
++                            step.router_ms, step.hot_ms, step.cold_ms, step.copy_overlap_ms,
++                            step.min_prior, step.max_prior);
++                }
++            }
+         }
+         const double enq_us  = std::chrono::duration<double, std::micro>(t_enq - t_copy).count();
+         const double sync_us = std::chrono::duration<double, std::micro>(t_end - t_cpu).count();
+@@ -5539,6 +5605,10 @@
+     uint64_t pin_steered_hits_ = 0, pin_steered_routes_ = 0;
+     uint64_t pin_natural_hits_ = 0, pin_natural_routes_ = 0;
+     bool pin_decode_telemetry_ = false;
++    bool fable_k1_ = false;
++    bool fable_stage_trace_ = false;
++    std::string fable_phase_file_;
++    std::string_view fable_phase_name_;
+     uint64_t pin_decode_calls_ = 0, pin_decode_direct_ = 0, pin_decode_bounce_ = 0, pin_decode_seed_ = 0;
+     uint64_t pin_decode_requests_ = 0, pin_decode_bounce_requests_ = 0;
+     double pin_decode_copy_us_ = 0.0;
+@@ -5952,6 +6022,11 @@
+         freeze_prefill_ = env_int("K31_STRATA_FREEZE_PREFILL", 0, 0, 1) != 0;
+         force_exact_decode_ = env_int("K31_STRATA_FORCE_EXACT_DECODE", 0, 0, 1) != 0;
+         prof_enabled_ = env_int("LLAMA_SPEC_PROF", 0, 0, 1) != 0;
++        fable_k1_ = env_int("K31_STRATA_FABLE_K1", 0, 0, 1) != 0;
++        fable_stage_trace_ = env_int("K31_STRATA_FABLE_STAGE_TRACE", 0, 0, 1) != 0;
++        if (fable_k1_) {
++            if (const char* path = std::getenv("K31_STRATA_FABLE_PHASE_FILE")) fable_phase_file_ = path;
++        }
+         pin_decode_telemetry_ = env_int("K31_STRATA_PIN_TELEMETRY", 0, 0, 1) != 0;
+         decode_top_k_ = env_int("K31_STRATA_DECODE_TOP_K", 16, 1, 16);
+         max_cold_experts_ = env_int("K31_STRATA_MAX_COLD_EXPERTS", 0, 0, 128);
+@@ -5968,7 +6043,8 @@
+             const float value = std::strtof(threshold, &end);
+             if (end != threshold && *end == '\0' && value >= 0.0f && value <= 1.0f) draft_conf_promo_min_ = value;
+         }
+-        if (const char* env_rp = std::getenv("K31_STRATA_ROUTE_PRIOR")) route_prior_ = std::max(0.0f, std::strtof(env_rp, nullptr));
++        if (const char* env_rp = std::getenv("K31_STRATA_ROUTE_PRIOR"))
++            route_prior_ = k31_strata_fable::route_prior(std::strtof(env_rp, nullptr), fable_k1_);
+         if (const char* env_tk = std::getenv("K31_STRATA_TAIL_SKIP_MIN_K")) tail_skip_min_k_ = std::clamp(std::atoi(env_tk), 1, 32);
+         if (const char* env_tf = std::getenv("K31_STRATA_TAIL_SKIP_MAX_FRAC")) tail_skip_max_frac_ = std::clamp(std::strtof(env_tf, nullptr), 0.0f, 0.5f);
+         if (const char* env_do = std::getenv("K31_STRATA_DRAFT_ONLY_APPROX")) draft_only_approx_ = (std::atoi(env_do) != 0);
+@@ -6173,8 +6249,8 @@
+             K31_CUDA_CHECK(cudaEventCreate(&ctx.ev_h2d_begin));
+             K31_CUDA_CHECK(cudaEventCreate(&ctx.ev_h2d_end));
+             K31_CUDA_CHECK(cudaEventCreateWithFlags(&ctx.ev_repack_done,  cudaEventDisableTiming));
+-            K31_CUDA_CHECK(cudaEventCreateWithFlags(&ctx.ev_done, demand_trace_ ? cudaEventDefault : cudaEventDisableTiming));
+-            if (demand_trace_) {
++            K31_CUDA_CHECK(cudaEventCreateWithFlags(&ctx.ev_done, demand_trace_ || fable_stage_trace_ ? cudaEventDefault : cudaEventDisableTiming));
++            if (demand_trace_ || fable_stage_trace_) {
+                 K31_CUDA_CHECK(cudaEventCreate(&ctx.ev_trace_begin));
+                 K31_CUDA_CHECK(cudaEventCreate(&ctx.ev_trace_hot));
+             }
+--- /dev/null
++++ b/kimi-strata-direct/csrc/k31_strata_fable.hpp
+@@ -0,0 +1,72 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <limits>
++#include <string_view>
++
++namespace k31_strata_fable {
++inline constexpr float decode_prior_limit = .092f;
++inline constexpr size_t mib = size_t{1} << 20;
++inline constexpr size_t pte_reserve = 800 * mib;
++inline constexpr size_t max_cold_payload = 418 * (size_t{1} << 30);
++
++inline float route_prior(float requested, bool enabled) {
++    if (!enabled) return std::max(0.0f, requested);
++    return std::isfinite(requested) ? std::clamp(requested, 0.0f, decode_prior_limit) : 0.0f;
++}
++
++inline constexpr size_t minimum_free(int rank, bool headless, bool registered) {
++    const auto floor = (rank == 0 && !headless ? 1800u : 512u) * mib;
++    return floor + (registered ? 0 : pte_reserve);
++}
++
++struct DecodePhase {
++    std::string_view name;
++    float prior;
++    int top_k;
++    int max_cold;
++    int max_cold_per_token;
++    bool partial;
++    std::array<int,16> early_stripes;
++};
++
++inline constexpr auto phase_speed_stripes = std::array<int,16>{12,8,6,4,3,3,3,3,3,3,3,3,3,3,3,3};
++inline constexpr auto phase_regular_stripes = std::array<int,16>{12,12,8,8,6,6,6,6,4,4,4,4,3,3,3,3};
++
++inline constexpr DecodePhase decode_phase(std::string_view name) {
++    if (name == "regular") return {"regular", .070f, 16, 0, 16, false, phase_regular_stripes};
++    if (name == "speed") return {"speed", .085f, 12, 8, 3, true, phase_speed_stripes};
++    if (name == "speed-low") return {"speed-low", .060f, 12, 8, 3, true, phase_speed_stripes};
++    return {};
++}
++
++struct TargetStages {
++    double router_ms = 0;
++    double hot_ms = 0;
++    double cold_ms = 0;
++    double copy_overlap_ms = 0;
++    double span_ms = 0;
++    float min_prior = std::numeric_limits<float>::max();
++    float max_prior = 0;
++    int layers = 0;
++
++    void add(double routed_ms, double routing_ms, double hot_gpu_ms, double copy_ms,
++             float layer_min_prior, float layer_max_prior) {
++        router_ms += routing_ms;
++        const double hot = std::min(routed_ms, hot_gpu_ms);
++        hot_ms += hot;
++        cold_ms += routed_ms - hot;
++        copy_overlap_ms += copy_ms;
++        min_prior = std::min(min_prior, layer_min_prior);
++        max_prior = std::max(max_prior, layer_max_prior);
++        ++layers;
++    }
++
++    double outside_routed_moe_ms() const {
++        return std::max(0.0, span_ms - (router_ms + hot_ms + cold_ms));
++    }
++};
++}
+--- a/kimi-strata-direct/draft/speculative.cpp
++++ b/kimi-strata-direct/draft/speculative.cpp
+@@ -9,6 +9,7 @@
+ #include "ngram-map.h"
+ #include "ngram-mod.h"
+ #include "k31_strata_prompt_lookup.hpp"
++#include "strata-cost-draft.hpp"
+ #include "sampling.h"
+ 
+ #include <algorithm>
+@@ -2027,6 +2028,13 @@
+     k31_prefix_calibrator online_calibrator;
+     std::vector<std::array<k31_cal_probe_state, 2>> probe_states;
+     std::vector<k31_dspark_proposal> proposals;
++    ergo_draft_governor strata_cost;
++    bool strata_cost_pending = false;
++
++    bool use_strata_cost() const {
++        return n_seq == 1 && k31_draft_policy::env_float("STRATA_COST_GOVERNOR", 0) == 1.0f;
++    }
++
+ 
+     // the Markov head reads the context state of the last committed token (Inkling2 f_rnn)
+     // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
+@@ -2137,6 +2145,10 @@
+             online_calibrator = {};
+             probe_states[seq_id] = {};
+         }
++        if (use_strata_cost()) {
++            strata_cost = {};
++            strata_cost_pending = false;
++        }
+         phase_ctrl.on_begin(seq_id, params.ctx_dft, prompt);
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+@@ -2145,13 +2157,25 @@
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+         if (!is_other) {
+             phase_ctrl.on_accept(seq_id, params.ctx_dft, n_accepted);
+-        }
++            if (strata_cost_pending) strata_cost.observe(n_accepted);
++        } else if (use_strata_cost()) {
++            strata_cost.reset_clock();
++        }
++        strata_cost_pending = false;
+     }
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+         const k31_draft_policy policy(params.p_min, k31_phase_adapt_ctrl::env_default_enabled());
+         const bool legacy_draft_conf = k31_draft_policy::env_float("K31_STRATA_DRAFT_CONF", 0) == 1.0f;
++        const bool cost_governor = use_strata_cost();
++        const int64_t cost_started_us = cost_governor ? ggml_time_us() : 0;
++        const int64_t previous_draft_us = strata_cost.t_last_us;
++        if (cost_governor) {
++            strata_cost_pending = false;
++            strata_cost.tick(cost_started_us);
++        }
++
+         std::fill(proposals.begin(), proposals.end(), k31_dspark_proposal{});
+ 
+         batch.clear();
+@@ -2272,19 +2296,36 @@
+             const float eff_p_min = policy.p_min;
+             const float dcut_cum_min = policy.cum_p_min;
+             const float dcut_moe_cost = policy.moe_cost;
+-            const bool use_phase_ctrl = policy.adapt != 0;
++            const bool use_phase_ctrl = policy.adapt != 0 || cost_governor;
+             const auto clamp_even_bucket = [](size_t n) { return size_t(k31_even_draft(int(n))); };
+             const size_t n_avail_slots = size_t(n_block_tokens - i_draft_beg);
+             const size_t max_even_k = clamp_even_bucket(n_avail_slots);
+             auto & proposal = proposals[seq_id];
+             const int phase = policy.in_think(seq_id, dp);
+             const auto choose_k = [&](const float * slot_prob, float zero_floor, const float * legacy_prob) -> size_t {
++                if (cost_governor) {
++                    const int selected = strata_cost_draft(strata_cost, slot_prob, int(max_even_k), params.n_min);
++                    if (selected >= 0) {
++                        strata_cost_pending = true;
++                        return size_t(selected);
++                    }
++                }
+                 const int selected = proposal.select_online(policy, online_calibrator, probe_states[seq_id][phase],
+                         slot_prob, int(max_even_k), params.n_min, phase);
+                 return selected >= 0 ? size_t(selected)
+                     : phase_ctrl.choose_even_k(seq_id, max_even_k, legacy_prob, n_avail_slots, zero_floor);
+             };
+             const auto finish_proposal = [&](const float * slot_prob) {
++                if (strata_cost_pending) {
++                    strata_cost.commit_draft(result.size());
++                    if (result.empty()) strata_cost.observe(0);
++                    if (k31_draft_policy::env_float("STRATA_COST_TRACE", 0) == 1.0f)
++                        LOG_INF("[STRATA-COST] kept=%zu rho=%.4f observations=%" PRIu64
++                                " draft_ms=%.3f previous_step_ms=%.3f\n",
++                                result.size(), strata_cost.rho(), strata_cost.n_observed,
++                                double(ggml_time_us() - cost_started_us) / 1000.0,
++                                previous_draft_us < 0 ? 0.0 : double(cost_started_us - previous_draft_us) / 1000.0);
++                }
+                 proposal.capture_raw(legacy_draft_conf, slot_prob, int(result.size()));
+                 phase_ctrl.record_draft_tokens(seq_id, result);
+             };
+--- /dev/null
++++ b/kimi-strata-direct/draft/ergo-draft-governor.h
+@@ -0,0 +1,179 @@
++#pragma once
++
++// Cost-aware draft-length governor for DSpark block drafts.
++//
++// A fixed confidence threshold cuts a draft at the same place whatever one
++// more verified position costs. This governor keeps draft position k+1 only
++// when that raises expected committed tokens per millisecond.
++//
++// With k drafts a verify step costs F + c*k and commits 1 + A(k) tokens, where
++// A(k) = s[1] + ... + s[k] and s[i] is the probability that the first i draft
++// tokens are all accepted. Position k+1 pays for itself exactly when
++//
++//     s[k+1] * (rho + k) > 1 + A(k),      rho = F / c.
++//
++// s is non-increasing, so stopping at the first position that fails is optimal.
++//
++// Two things are learned while decoding and neither changes target logits:
++//   - s is calibrated against what the target actually accepted. The proxy is
++//     the running product of the drafter's per-position confidence. Each bin
++//     starts at the proxy's own value and moves to the observed frequency.
++//   - rho is fitted from wall time between drafts against draft length, so a
++//     position that drags in cold experts raises c and shortens later drafts.
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++struct ergo_draft_governor {
++    static constexpr int   n_bins  = 16;
++    static constexpr float rho_min = 2.0f;
++    static constexpr float rho_max = 64.0f;
++
++    // Step cost over the cost of one more position. Used until the fit is trusted.
++    float rho_config = 12.0f;
++    bool  online_cost = true;
++    // Pseudo-count that holds a calibration bin at its prior.
++    float prior_weight = 8.0f;
++    // Every Nth draft carries one position past the rule so that bins below
++    // the cut keep receiving labels. 0 disables.
++    int explore_every = 16;
++
++    std::array<double, n_bins> seen{};
++    std::array<double, n_bins> hit{};
++
++    // Exponentially weighted fit of step_ms against draft length.
++    double fit_decay = 0.995;
++    double fit_w = 0.0, fit_k = 0.0, fit_t = 0.0, fit_kk = 0.0, fit_kt = 0.0;
++
++    std::vector<float> proxies; // survival proxy of each kept position
++    float    proxy = 1.0f;
++    float    expected = 0.0f;   // A(k) over the kept positions
++    float    last_survival = 1.0f;
++    bool     explored = false;
++    uint64_t n_drafts = 0;
++    uint64_t n_observed = 0;
++    int64_t  t_last_us = -1;
++    int      k_last = 0;
++
++    static int bin_of(float x) {
++        const float clamped = std::min(1.0f, std::max(0.0f, x));
++        return std::min(n_bins - 1, int(clamped * n_bins));
++    }
++
++    // Calibrated probability that a prefix with this proxy is fully accepted.
++    float survival(float x) const {
++        const float prior = std::min(1.0f, std::max(0.0f, x));
++        const int b = bin_of(prior);
++        return float((hit[b] + double(prior_weight) * prior) / (seen[b] + double(prior_weight)));
++    }
++
++    bool cost_fit(double & fixed_ms, double & position_ms) const {
++        if (fit_w < 32.0) {
++            return false;
++        }
++        const double mean_k = fit_k / fit_w;
++        const double mean_t = fit_t / fit_w;
++        const double var_k = fit_kk / fit_w - mean_k * mean_k;
++        if (var_k < 0.25) {
++            return false;
++        }
++        position_ms = (fit_kt / fit_w - mean_k * mean_t) / var_k;
++        fixed_ms = mean_t - position_ms * mean_k;
++        return true;
++    }
++
++    float rho() const {
++        double fixed_ms = 0.0, position_ms = 0.0;
++        if (!online_cost || !cost_fit(fixed_ms, position_ms)) {
++            return std::min(rho_max, std::max(rho_min, rho_config));
++        }
++        if (fixed_ms <= 0.0) {
++            return rho_min;
++        }
++        if (position_ms <= fixed_ms / rho_max) {
++            return rho_max;
++        }
++        return std::min(rho_max, std::max(rho_min, float(fixed_ms / position_ms)));
++    }
++
++    // A new prompt: the gap since the last draft is not a decode step.
++    void reset_clock() {
++        t_last_us = -1;
++    }
++
++    // Call when a draft starts. Closes the step that the previous draft began.
++    void tick(int64_t now_us) {
++        if (t_last_us >= 0) {
++            const double step_ms = double(now_us - t_last_us) / 1000.0;
++            if (step_ms > 0.0 && step_ms < 2000.0) {
++                fit_w  = fit_w  * fit_decay + 1.0;
++                fit_k  = fit_k  * fit_decay + k_last;
++                fit_t  = fit_t  * fit_decay + step_ms;
++                fit_kk = fit_kk * fit_decay + double(k_last) * k_last;
++                fit_kt = fit_kt * fit_decay + double(k_last) * step_ms;
++            }
++        }
++        t_last_us = now_us;
++    }
++
++    void begin_draft() {
++        proxies.clear();
++        proxy = 1.0f;
++        expected = 0.0f;
++        last_survival = 1.0f;
++        explored = false;
++        ++n_drafts;
++    }
++
++    // Offer the next draft position. Returns false to end the draft here.
++    // can_truncate is false while the draft is below its required minimum.
++    bool consider(float p_step, bool can_truncate) {
++        const float p = std::min(1.0f, std::max(0.0f, p_step));
++        const float next_proxy = proxy * p;
++        const float s = std::min(last_survival, survival(next_proxy));
++        const int k = int(proxies.size());
++        if (can_truncate && !(s * (rho() + k) > 1.0f + expected)) {
++            const bool explore = explore_every > 0 && !explored && n_drafts % uint64_t(explore_every) == 0;
++            if (!explore) {
++                return false;
++            }
++            explored = true;
++        }
++        proxies.push_back(next_proxy);
++        proxy = next_proxy;
++        expected += s;
++        last_survival = s;
++        return true;
++    }
++
++    // The caller may shorten or drop the draft after the loop.
++    void commit_draft(size_t n_kept) {
++        if (proxies.size() > n_kept) {
++            proxies.resize(n_kept);
++        }
++        k_last = int(proxies.size());
++    }
++
++    // The target accepted the first n_accepted tokens of the last draft.
++    void observe(int n_accepted) {
++        for (size_t i = 0; i < proxies.size(); ++i) {
++            const int b = bin_of(proxies[i]);
++            if (seen[b] >= 4096.0) {
++                // Halve old evidence so the table follows a change of regime.
++                seen[b] *= 0.5;
++                hit[b] *= 0.5;
++            }
++            seen[b] += 1.0;
++            if (int(i) < n_accepted) {
++                hit[b] += 1.0;
++            }
++        }
++        if (!proxies.empty()) {
++            ++n_observed;
++        }
++        proxies.clear();
++    }
++};
+--- /dev/null
++++ b/kimi-strata-direct/draft/strata-cost-draft.hpp
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include "ergo-draft-governor.h"
++
++#include <cmath>
++
++// Strata captures 1/3/5/7 target rows. Compare the same Fable objective
++// at the supported two-token boundaries before selecting a proposal.
++inline int strata_cost_draft(ergo_draft_governor & gov, const float * confidence,
++                            int max_even, int minimum) {
++    if (!confidence || max_even < 2 || minimum > max_even) return -1;
++    for (int k = 0; k < max_even; ++k) {
++        if (!std::isfinite(confidence[k]) || confidence[k] < 0.0f || confidence[k] > 1.001f) return -1;
++    }
++    gov.begin_draft();
++    const float rho = gov.rho();
++    int best = minimum > 0 ? std::max(2, (minimum + 1) & ~1) : 0;
++    float best_rate = best ? -1.0f : 1.0f / rho;
++    for (int k = 1; k <= max_even; ++k) {
++        gov.consider(confidence[k - 1], false);
++        if ((k & 1) || k < minimum) continue;
++        const float rate = (1.0f + gov.expected) / (rho + k);
++        if (rate > best_rate) {
++            best = k;
++            best_rate = rate;
++        }
++    }
++    if (gov.explore_every > 0 && gov.n_drafts % uint64_t(gov.explore_every) == 0)
++        best = std::min(max_even, best + 2);
++    gov.commit_draft(best);
++    return best;
++}
+--- a/kimi-strata-direct/scripts/launch.sh
++++ b/kimi-strata-direct/scripts/launch.sh
+@@ -608,7 +608,7 @@
+ export LD_LIBRARY_PATH="${LLAMA_SRC}/build/bin:${LD_LIBRARY_PATH:-}"
+ export LLAMA_DROP_PAGE_CACHE=1
+ export K31_STRATA_MOE=1
+-export K31_STRATA_LIB="/var/tmp/romed8-post-reboot.h1uc3p6I/direct-read-report/strata-direct/libk31_strata_direct.so"
++export K31_STRATA_LIB="${K31_STRATA_LIB:-/var/tmp/romed8-post-reboot.h1uc3p6I/direct-read-report/fable-dec10-25tps/strata-k1/build/libk31_strata_direct.so}"
+ export K31_STRATA_DIRECT_COLD_INDEX="/var/tmp/romed8-post-reboot.h1uc3p6I/direct-read-report/strata-direct/source-index.tsv"
+ export K31_STRATA_DMA_MODE="${K31_STRATA_DMA_MODE:-sm_uint4}"
+ export K31_LOAD_MODE=mmap
+@@ -691,7 +691,7 @@
+ export K31_STRATA_PURE_GPU_MAX_M="${K31_STRATA_PURE_GPU_MAX_M:-2}"
+ case "${K31_MODE}" in
+     regular) export K31_STRATA_ROUTE_PRIOR="${K31_STRATA_ROUTE_PRIOR:-0.07}" ;;
+-    speed)   export K31_STRATA_ROUTE_PRIOR=0.12 ;;
++    speed)   export K31_STRATA_ROUTE_PRIOR="${K31_STRATA_ROUTE_PRIOR:-0.085}" ;;
+     boost)   export K31_STRATA_ROUTE_PRIOR="${K31_STRATA_ROUTE_PRIOR:-0.085}" ;;
+     exact)   export K31_STRATA_ROUTE_PRIOR="${K31_STRATA_ROUTE_PRIOR:-0}" ;;
+ esac
+--- /dev/null
++++ b/kimi-strata-direct/tests/fable-k1-fixture.cpp
+@@ -0,0 +1,93 @@
++#include "k31_strata_fable.hpp"
++#include "strata-cost-draft.hpp"
++
++#include <array>
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <limits>
++#include <thread>
++
++static void test_drafting() {
++    ergo_draft_governor gov;
++    gov.explore_every = 0;
++    const std::array<float, 6> high{.99f,.99f,.99f,.99f,.99f,.99f};
++    const std::array<float, 6> low{.01f,.01f,.01f,.01f,.01f,.01f};
++    float invalid[] = {.8f, std::numeric_limits<float>::infinity()};
++
++    assert(strata_cost_draft(gov, invalid, 2, 0) == -1);
++    assert(strata_cost_draft(gov, high.data(), 0, 0) == -1);
++    assert(strata_cost_draft(gov, high.data(), 2, 3) == -1);
++    assert(strata_cost_draft(gov, high.data(), 6, 2) == 6);
++    gov.commit_draft(4);
++    gov.observe(3);
++    assert(gov.n_observed == 1);
++    assert(strata_cost_draft(gov, low.data(), 6, 0) == 0);
++    assert(strata_cost_draft(gov, low.data(), 6, 2) == 2);
++    assert(strata_cost_draft(gov, low.data(), 6, 3) == 4);
++
++    gov = {};
++    gov.explore_every = 2;
++    assert(strata_cost_draft(gov, low.data(), 6, 2) == 2);
++    assert(strata_cost_draft(gov, low.data(), 6, 2) == 4);
++    assert(gov.k_last == 4);
++
++    gov = {};
++    gov.rho_config = 3.f;
++    int64_t now = 0;
++    gov.tick(now);
++    for (int i = 0; i < 120; ++i) {
++        const auto k = 2 + 2 * (i % 3);
++        gov.k_last = k;
++        now += (120 + 10 * k) * 1000;
++        gov.tick(now);
++    }
++    assert(std::fabs(gov.rho() - 12.f) < 1e-3f);
++    gov.reset_clock();
++    const double samples = gov.fit_w;
++    gov.tick(now + 10000000);
++    assert(gov.fit_w == samples);
++}
++
++static void test_phase_memory_and_stage() {
++    using namespace k31_strata_fable;
++    const auto high = decode_phase("speed");
++    const auto low = decode_phase("speed-low");
++    const auto regular = decode_phase("regular");
++    assert(high.prior == .085f && high.top_k == 12 && high.partial);
++    assert(high.max_cold == 8 && high.max_cold_per_token == 3);
++    assert(low.prior == .06f && low.early_stripes == high.early_stripes);
++    assert(regular.prior == .07f && regular.top_k == 16 && !regular.partial);
++    assert(regular.max_cold == 0 && regular.max_cold_per_token == 16);
++    assert(regular.early_stripes != high.early_stripes);
++    assert(decode_phase("none").name.empty());
++    assert(route_prior(.12f, true) == .092f);
++    assert(route_prior(.12f, false) == .12f);
++    assert(route_prior(.06f, true) == .06f);
++    assert(route_prior(std::numeric_limits<float>::quiet_NaN(), true) == 0.0f);
++    for (int rank = 0; rank < 4; ++rank) {
++        assert(minimum_free(rank, true, true) == 512 * mib);
++        assert(minimum_free(rank, true, false) == 1312 * mib);
++        assert(minimum_free(rank, false, true) == (rank == 0 ? 1800 : 512) * mib);
++    }
++    assert(max_cold_payload == (418ull << 30));
++    TargetStages stages;
++    stages.add(2, .5, 3, 1, .06f, .085f);
++    stages.add(3, .5, 1, 1, .07f, .07f);
++    stages.span_ms = 10;
++    assert(stages.layers == 2 && stages.router_ms == 1 && stages.hot_ms == 3 && stages.cold_ms == 2);
++    assert(stages.outside_routed_moe_ms() == 4 && stages.copy_overlap_ms == 2);
++    assert(stages.min_prior == .06f && stages.max_prior == .085f);
++}
++
++int main() {
++    std::array<std::thread, 4> threads;
++    for (auto & thread : threads) thread = std::thread([] {
++        for (int i = 0; i < 50; ++i) {
++            test_drafting();
++            test_phase_memory_and_stage();
++        }
++    });
++    for (auto & thread : threads) thread.join();
++    std::puts("PASS paired Fable draft decisions, warm phase policy, VRAM floors and stage ledger");
++}

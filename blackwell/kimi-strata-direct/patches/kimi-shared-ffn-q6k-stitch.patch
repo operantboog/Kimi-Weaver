@@ -1,0 +1,25 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3391,2 +3391,6 @@
+
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "k31_shared_ffn_q6k_stitch.cuh"
++#endif
++
+ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+@@ -3925,2 +3929,9 @@
+
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                if (node->op == GGML_OP_MUL_MAT && !should_launch_concurrent_events &&
++                    (!kda || !kda->plan.pending()) && k31_shexp::visit(*cuda_ctx, cgraph, i)) {
++                    i += k31_shexp::span - 1;
++                    continue;
++                }
++#endif
+                 bool protect_kda = false;
+@@ -4136,2 +4147,5 @@
+
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    k31_shexp::prepare(cuda_ctx->device);
++#endif
+     bool use_cuda_graph             = false;

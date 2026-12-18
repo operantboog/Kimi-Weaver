@@ -1,0 +1,71 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3698,7 +3698,17 @@
+ }
+ #endif // USE_CUDA_GRAPH
+
+-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++static bool k31_fusion_cc_supported(int cc) {
++    return cc == GGML_CUDA_CC_AMPERE_GA10X || cc >= GGML_CUDA_CC_BLACKWELL;
++}
++#include "k31_kda_6proj_stitch.cuh"
++#else
++namespace k31_kda6 { struct Stitch {}; }
++#endif
++
++static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key, k31_kda6::Stitch * kda) {
++    GGML_UNUSED(kda);
+     bool graph_evaluated_or_captured = false;
+
+     // flag used to determine whether it is an integrated_gpu
+@@ -3890,7 +3900,17 @@
+                     continue;
+                 }
+
+-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
++                bool protect_kda = false;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                if (kda && !should_launch_concurrent_events) {
++                    if (kda->visit(*cuda_ctx, cgraph, i)) {
++                        continue;
++                    }
++                    // A generic fusion must never skip a pending publication.
++                    protect_kda = kda->plan.pending();
++                }
++#endif
++                int nodes_to_skip = protect_kda || ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+
+                 if (nodes_to_skip != 0) {
+ #ifdef GGML_CUDA_DEBUG
+@@ -4135,6 +4155,17 @@
+     }
+ #endif // USE_CUDA_GRAPH
+
++    std::unique_ptr<k31_kda6::Stitch> kda;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (k31_kda6::selected() && (!use_cuda_graph || cuda_graph_update_required) &&
++        !ggml_cuda_kda_6proj_probe_config().enabled && !ggml_cuda_fusion_disabled() &&
++        k31_fusion_cc_supported(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++        kda.reset(new k31_kda6::Stitch);
++        kda->grid.prepare(); // occupancy queries outside capture
++        kda->reserve(*cuda_ctx, cgraph); // reserve VMM scratch before capture & nested stitches
++    }
++#endif
++
+     if (use_cuda_graph && cuda_graph_update_required) {
+ #ifdef USE_CUDA_GRAPH
+         if (ggml_cuda_kda_6proj_probe_config().enabled && graph != nullptr) {
+@@ -4153,7 +4183,10 @@
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+     }
+
+-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
++    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key, kda.get());
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    GGML_ASSERT(!kda || !kda->plan.pending());
++#endif
+
+     return GGML_STATUS_SUCCESS;
+ }

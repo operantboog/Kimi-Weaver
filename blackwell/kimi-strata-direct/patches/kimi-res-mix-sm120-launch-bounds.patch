@@ -1,0 +1,13 @@
+--- a/ggml/src/ggml-cuda/k31_res_mix_fused.cuh
++++ b/ggml/src/ggml-cuda/k31_res_mix_fused.cuh
+@@ -98,5 +98,10 @@
+ template <typename T, bool HasSrcNorm>
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
++// Leave register space for the FP32 variant on SM120. Keep the BF16 limit.
++__global__ __launch_bounds__(kBlockThreads, (sizeof(T) == 4 ? 5 : 6))
++#else
+ __global__ __launch_bounds__(kBlockThreads, 6)
++#endif
+ void res_mix_fused_kernel(const __grid_constant__ Plan<T> p) {
+     const int t    = static_cast<int>(blockIdx.x);
+     const int tid  = static_cast<int>(threadIdx.x);

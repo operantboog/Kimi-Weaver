@@ -1,0 +1,2615 @@
+diff --git a/common/json-schema-to-grammar.cpp b/common/json-schema-to-grammar.cpp
+index 4690a57fa..da4fbfe7b 100644
+--- a/common/json-schema-to-grammar.cpp
++++ b/common/json-schema-to-grammar.cpp
+@@ -16,6 +16,9 @@
+ using json = common_json;
+ 
+ static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
++    if (min_items > max_items) {
++        max_items = min_items;
++    }
+     auto has_max = max_items != std::numeric_limits<int>::max();
+ 
+     if (max_items == 0) {
+diff --git a/common/json-schema.cpp b/common/json-schema.cpp
+index ac69f6691..2c021752e 100644
+--- a/common/json-schema.cpp
++++ b/common/json-schema.cpp
+@@ -256,7 +256,7 @@ class common_chat_schema_builder {
+         if (schema.contains("$ref")) {
+             return build_ref(schema.at("$ref"), path);
+         }
+-        if (schema.contains("oneOf") || schema.contains("anyOf")) {
++        if ((schema.contains("oneOf") || schema.contains("anyOf")) && !schema.contains("properties")) {
+             const std::string key = schema.contains("oneOf") ? "oneOf" : "anyOf";
+             return build_alternatives<common_chat_schema_any_of>(schema.at(key), path + "/" + key);
+         }
+diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
+index 81cce2e2a..00278f04a 100644
+--- a/ggml/include/ggml-alloc.h
++++ b/ggml/include/ggml-alloc.h
+@@ -73,6 +73,14 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
+ 
+ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+ 
++// create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
++// and are freed with the last of these allocators
++// graphs of allocators that share buffers must not be computed at the same time, the caller orders them
++GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
++
++// false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
++GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
++
+ // Utils
+ // Create a buffer and allocate all the tensors in a ggml_context
+ 
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 58e771d42..d729892e0 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -352,6 +352,7 @@ extern "C" {
+     typedef void (*ggml_backend_sched_realloc_callback)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool backend_ids_changed, bool graph_size_changed, void * user_data);
+ 
+     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
++    // graph_size is the initial number of graph nodes, the scheduler grows to fit larger graphs
+     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
+     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
+ 
+@@ -359,6 +360,14 @@ extern "C" {
+     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
+     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
+ 
++    // Create a scheduler that allocates its graphs in the compute buffers of parent, the backends must use the same devices and buffer types
++    // The buffers grow to fit the graphs of the parent and of all its children, see ggml_gallocr_new_child
++    // Schedulers that share buffers must not compute at the same time: the caller synchronizes one before the other uses the buffers
++    GGML_API ggml_backend_sched_t ggml_backend_sched_new_child(ggml_backend_sched_t parent, ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
++
++    // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
++    GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
++
+     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
+     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
+ 
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 90082d861..a608f38a3 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -419,14 +419,21 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
+     return size;
+ }
+ 
+-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
++// with min_sizes, every chunk n is at least min_sizes[n] bytes
++static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, const size_t * min_sizes, enum ggml_backend_buffer_usage usage) {
+     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
+     if (buf == NULL) {
+         return NULL;
+     }
+ 
+-    for (int n = 0; n < talloc->n_chunks; n++) {
+-        size_t chunk_size = talloc->chunks[n]->max_size;
++    for (int n = 0; n < GGML_VBUFFER_MAX_CHUNKS; n++) {
++        size_t chunk_size = n < talloc->n_chunks ? talloc->chunks[n]->max_size : 0;
++        if (min_sizes != NULL && min_sizes[n] > chunk_size) {
++            chunk_size = min_sizes[n];
++        }
++        if (n >= talloc->n_chunks && chunk_size == 0) {
++            break;
++        }
+         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+         if (buf->chunks[n] == NULL) {
+             ggml_vbuffer_free(buf);
+@@ -449,6 +456,11 @@ static void ggml_vbuffer_reset(struct vbuffer * buf) {
+     }
+ }
+ 
++// true if a reset frees state of the tensors in the buffer (e.g. tensor extras)
++static bool ggml_vbuffer_has_reset(struct vbuffer * buf) {
++    return buf->chunks[0] != NULL && buf->chunks[0]->iface.reset != NULL;
++}
++
+ 
+ /////////////////////////////////////
+ 
+@@ -477,9 +489,19 @@ struct node_alloc {
+     struct tensor_alloc src[GGML_MAX_SRC];
+ };
+ 
++// the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
++struct ggml_gallocr_buf_pool {
++    int n_users; // the allocators that use the buffers
++    struct vbuffer ** buffers; // [n_buffers]
++    int n_buffers;
++    uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
++};
++
+ struct ggml_gallocr {
+     ggml_backend_buffer_type_t * bufts; // [n_buffers]
+-    struct vbuffer ** buffers; // [n_buffers]
++    struct ggml_gallocr_buf_pool * pool;
++    struct vbuffer ** buffers; // [n_buffers], pool->buffers
++    uint64_t alloc_gen; // pool->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
+     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
+     int n_buffers;
+ 
+@@ -493,6 +515,40 @@ struct ggml_gallocr {
+     int n_leafs;
+ };
+ 
++static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
++    struct ggml_gallocr_buf_pool * pool = (struct ggml_gallocr_buf_pool *)calloc(1, sizeof(struct ggml_gallocr_buf_pool));
++    GGML_ASSERT(pool != NULL);
++
++    pool->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
++    GGML_ASSERT(pool->buffers != NULL);
++
++    pool->n_buffers = n_bufs;
++    pool->n_users   = 1;
++
++    return pool;
++}
++
++static void ggml_gallocr_buf_pool_release(struct ggml_gallocr_buf_pool * pool) {
++    if (--pool->n_users > 0) {
++        return;
++    }
++    for (int i = 0; i < pool->n_buffers; i++) {
++        // skip if already freed
++        bool freed = false;
++        for (int j = 0; j < i; j++) {
++            if (pool->buffers[j] == pool->buffers[i]) {
++                freed = true;
++                break;
++            }
++        }
++        if (!freed) {
++            ggml_vbuffer_free(pool->buffers[i]);
++        }
++    }
++    free(pool->buffers);
++    free(pool);
++}
++
+ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
+     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
+     GGML_ASSERT(galloc != NULL);
+@@ -500,15 +556,15 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
+     galloc->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
+     GGML_ASSERT(galloc->bufts != NULL);
+ 
+-    galloc->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
+-    GGML_ASSERT(galloc->buffers != NULL);
++    galloc->pool = ggml_gallocr_buf_pool_new(n_bufs);
++    galloc->buffers = galloc->pool->buffers;
++    galloc->alloc_gen = UINT64_MAX;
+ 
+     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
+     GGML_ASSERT(galloc->buf_tallocs != NULL);
+ 
+     for (int i = 0; i < n_bufs; i++) {
+         galloc->bufts[i] = bufts[i];
+-        galloc->buffers[i] = NULL;
+ 
+         // check if the same buffer type is used multiple times and reuse the same allocator
+         for (int j = 0; j < i; j++) {
+@@ -533,25 +589,36 @@ ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
+     return ggml_gallocr_new_n(&buft, 1);
+ }
+ 
++ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
++    ggml_gallocr_t galloc = ggml_gallocr_new_n(parent->bufts, parent->n_buffers);
++
++    ggml_gallocr_buf_pool_release(galloc->pool);
++
++    galloc->pool = parent->pool;
++    galloc->pool->n_users++;
++    galloc->buffers = galloc->pool->buffers;
++
++    return galloc;
++}
++
++bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
++    return galloc->pool->n_users > 1;
++}
++
++bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
++    return galloc->alloc_gen == galloc->pool->gen;
++}
++
+ void ggml_gallocr_free(ggml_gallocr_t galloc) {
+     if (galloc == NULL) {
+         return;
+     }
+ 
++    if (galloc->pool != NULL) {
++        ggml_gallocr_buf_pool_release(galloc->pool);
++    }
++
+     for (int i = 0; i < galloc->n_buffers; i++) {
+-        if (galloc->buffers != NULL) {
+-            // skip if already freed
+-            bool freed = false;
+-            for (int j = 0; j < i; j++) {
+-                if (galloc->buffers[j] == galloc->buffers[i]) {
+-                    freed = true;
+-                    break;
+-                }
+-            }
+-            if (!freed) {
+-                ggml_vbuffer_free(galloc->buffers[i]);
+-            }
+-        }
+         if (galloc->buf_tallocs != NULL) {
+             // skip if already freed
+             bool freed = false;
+@@ -570,7 +637,6 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
+     ggml_hash_set_free(&galloc->hash_set);
+     free(galloc->hash_values);
+     free(galloc->bufts);
+-    free(galloc->buffers);
+     free(galloc->buf_tallocs);
+     free(galloc->node_allocs);
+     free(galloc->leaf_allocs);
+@@ -635,7 +701,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+                 }
+ 
+                 // if the node's data is external, then we cannot re-use it
+-                if (!ggml_gallocr_is_own(galloc, parent)) {
++                if (!ggml_gallocr_is_own(galloc, parent->view_src ? parent->view_src : parent)) {
+                     AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
+                     continue;
+                 }
+@@ -656,13 +722,11 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+                     if (ggml_impl_is_view(parent)) {
+                         struct ggml_tensor * view_src = parent->view_src;
+                         struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+-                        if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && view_src->data == parent->data) {
++                        if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0) {
+                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
+-                            assert(view_src_hn->addr.chunk == p_hn->addr.chunk && view_src_hn->addr.offset == p_hn->addr.offset);
+-                            hn->buffer_id = p_hn->buffer_id;
+-                            hn->addr = p_hn->addr;
+-                            p_hn->allocated = false; // avoid freeing the parent
+-                            view_src_hn->allocated = false;
++                            hn->buffer_id = view_src_hn->buffer_id;
++                            hn->addr = view_src_hn->addr;
++                            view_src_hn->allocated = false; // avoid freeing the parent
+                             ggml_gallocr_free_extra_space(galloc, node, view_src);
+                             return;
+                         }
+@@ -920,6 +984,11 @@ static bool ggml_gallocr_reserve_n_impl(
+                 realloc = true;
+             }
+         }
++        const bool shared = ggml_gallocr_buf_pool_shared(galloc);
++        if (realloc && shared && no_alloc) {
++            // only measuring, keep the buffer of the other allocators
++            realloc = false;
++        }
+         if (realloc) {
+ #ifndef NDEBUG
+             {
+@@ -930,11 +999,20 @@ static bool ggml_gallocr_reserve_n_impl(
+                 }
+             }
+ #endif
++            // a shared buffer keeps the size of every chunk, the other allocators may need it
++            // free the old buffer first, so that growing it does not need room for both
++            size_t prev_sizes[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
++            if (shared && galloc->buffers[i] != NULL) {
++                for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
++                    prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
++                }
++            }
+             ggml_vbuffer_free(galloc->buffers[i]);
+-            if (no_alloc) {
+-                galloc->buffers[i] = NULL;
+-            } else {
+-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++            galloc->buffers[i] = NULL;
++            // the tensors allocated in the old buffer are no longer valid
++            galloc->pool->gen++;
++            if (!no_alloc) {
++                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                 if (galloc->buffers[i] == NULL) {
+                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                     return false;
+@@ -1005,6 +1083,13 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
+ }
+ 
+ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
++    // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        if (galloc->buffers[i] == NULL) {
++            return true;
++        }
++    }
++
+     if (galloc->n_nodes != graph->n_nodes) {
+ #ifndef NDEBUG
+         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
+@@ -1068,8 +1153,13 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
+     for (int i = 0; i < galloc->n_buffers; i++) {
+         if (galloc->buffers[i] != NULL) {
+             ggml_vbuffer_reset(galloc->buffers[i]);
++            if (ggml_gallocr_buf_pool_shared(galloc) && ggml_vbuffer_has_reset(galloc->buffers[i])) {
++                // the reset also freed the state of the tensors of the other allocators
++                galloc->pool->gen++;
++            }
+         }
+     }
++    galloc->alloc_gen = galloc->pool->gen;
+ 
+     // allocate the graph tensors from the previous assignments
+     // leafs
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 9a12391bb..9c106629c 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1257,6 +1257,8 @@ struct ggml_backend_sched {
+     int graph_size;
+     int prev_graph_size;
+ 
++    size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies
++
+     int debug_realloc;
+ 
+     // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
+@@ -2088,6 +2090,31 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     }
+ }
+ 
++static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
++    if (sched->callback_realloc != NULL) {
++        sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
++    }
++
++    if (sched->debug_realloc > 0) {
++        // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
++        // example: https://github.com/ggml-org/llama.cpp/pull/17143
++        const bool unexpected = !backend_ids_changed && !graph_size_changed;
++
++        if (unexpected || sched->debug_realloc > 1) {
++            GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
++                    sched->graph_size, sched->graph.n_nodes, sched->graph.n_leafs, sched->debug_realloc);
++        }
++    }
++}
++
++static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
++    size_t size = 0;
++    for (int i = 0; i < sched->n_backends; i++) {
++        size += ggml_gallocr_get_buffer_size(sched->galloc, i);
++    }
++    return size;
++}
++
+ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+     bool backend_ids_changed = false;
+     for (int i = 0; i < sched->graph.n_nodes; i++) {
+@@ -2116,19 +2143,11 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
+         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
+ 
+-        if (sched->callback_realloc != NULL) {
+-            sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
+-        }
+-
+-        if (sched->debug_realloc > 0) {
+-            // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
+-            // example: https://github.com/ggml-org/llama.cpp/pull/17143
+-            const bool unexpected = !backend_ids_changed && !graph_size_changed;
+-
+-            if (unexpected || sched->debug_realloc > 1) {
+-                GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
+-                        sched->graph_size, sched->graph.n_nodes, sched->graph.n_leafs, sched->debug_realloc);
+-            }
++        // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
++        // so only a growth of the buffers is a reallocation
++        const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
++        if (!shared) {
++            ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
+         }
+ 
+         // the re-allocation may cause the split inputs to be moved to a different address
+@@ -2137,10 +2156,16 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+             ggml_backend_synchronize(sched->backends[i]);
+         }
+ 
++        const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
++
+         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
+             return false;
+         }
++
++        if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
++            ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
++        }
+         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+             return false;
+@@ -2374,6 +2399,71 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     return GGML_STATUS_SUCCESS;
+ }
+ 
++// the tensors already in the hash table keep their backend assignment (e.g. ggml_backend_sched_set_tensor_backend) and the backend ids of the previous graph are kept
++// the tensor copies are not kept, the ones created by the split live in the context buffer freed below
++static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t graph_size) {
++    struct ggml_hash_set hash_set = ggml_hash_set_new(graph_size);
++
++    const size_t n_copies = sched->n_backends * sched->n_copies;
++
++    int                 * backend_ids   = (int *) malloc(hash_set.size * sizeof(int));
++    struct ggml_tensor ** copies        = (ggml_tensor **) malloc(hash_set.size * n_copies * sizeof(struct ggml_tensor *));
++    bool                * requires_copy = (bool *) malloc(hash_set.size * sizeof(bool));
++    GGML_ASSERT(backend_ids != NULL && copies != NULL && requires_copy != NULL);
++
++    memset(backend_ids,   -1, hash_set.size * sizeof(int));
++    memset(copies,         0, hash_set.size * n_copies * sizeof(struct ggml_tensor *));
++    memset(requires_copy,  0, hash_set.size * sizeof(bool));
++
++    for (size_t i = 0; i < sched->hash_set.size; i++) {
++        if (!ggml_bitset_get(sched->hash_set.used, i)) {
++            continue;
++        }
++        const size_t j = ggml_hash_insert(&hash_set, sched->hash_set.keys[i]);
++        backend_ids[j]   = sched->hv_tensor_backend_ids[i];
++        requires_copy[j] = sched->hv_tensor_requires_copy[i];
++    }
++
++    ggml_hash_set_free(&sched->hash_set);
++    free(sched->hv_tensor_backend_ids);
++    free(sched->hv_tensor_copies);
++    free(sched->hv_tensor_requires_copy);
++
++    sched->hash_set                = hash_set;
++    sched->hv_tensor_backend_ids   = backend_ids;
++    sched->hv_tensor_copies        = copies;
++    sched->hv_tensor_requires_copy = requires_copy;
++
++    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
++    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
++    int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
++    for (int ** p : ids) {
++        *p = (int *) realloc(*p, nodes_size * sizeof(int));
++        GGML_ASSERT(*p != NULL);
++        memset(*p + sched->nodes_capacity, 0, (nodes_size - sched->nodes_capacity) * sizeof(int));
++    }
++    sched->nodes_capacity = nodes_size;
++
++    free(sched->context_buffer);
++    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
++    sched->context_buffer = (char *) malloc(sched->context_buffer_size);
++    GGML_ASSERT(sched->context_buffer != NULL);
++}
++
++static void ggml_backend_sched_fit_graph(ggml_backend_sched_t sched, const struct ggml_cgraph * graph) {
++    const size_t n = graph->n_nodes + graph->n_leafs;
++    if (sched->hash_set.size >= n) {
++        return;
++    }
++    // the previous graph may still use the split inputs in the context buffer
++    // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
++    for (int i = 0; i < sched->n_backends; i++) {
++        ggml_backend_synchronize(sched->backends[i]);
++    }
++    // twice the size keeps the hash table at most half full, as the hash table of a graph
++    ggml_backend_sched_set_graph_size(sched, 2*n);
++}
++
+ ggml_backend_sched_t ggml_backend_sched_new(
+         ggml_backend_t * backends,
+         ggml_backend_buffer_type_t * bufts,
+@@ -2400,26 +2490,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
+     sched->n_backends = n_backends;
+     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
+ 
+-    // initialize hash table
+-    // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
+-    sched->hash_set    = ggml_hash_set_new(graph_size);
+-    sched->hv_tensor_backend_ids   = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
+-    sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+-    sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+-
+-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
+-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
+-    sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
+-    sched->leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->leaf_backend_ids[0]));
+-    sched->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_node_backend_ids[0]));
+-    sched->prev_leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_leaf_backend_ids[0]));
++    ggml_backend_sched_set_graph_size(sched, graph_size);
+ 
+     sched->graph_size      = 0;
+     sched->prev_graph_size = 0;
+ 
+-    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
+-    sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+-
+     const int initial_splits_capacity = 16;
+     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
+     sched->splits_capacity = initial_splits_capacity;
+@@ -2497,8 +2572,8 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+ 
+ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
+     GGML_ASSERT(sched);
+-    GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
+     GGML_ASSERT(sizes);
++    ggml_backend_sched_fit_graph(sched, measure_graph);
+ 
+     ggml_backend_sched_reset(sched);
+ 
+@@ -2511,7 +2586,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
+ 
+ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
+     GGML_ASSERT(sched);
+-    GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
++    ggml_backend_sched_fit_graph(sched, measure_graph);
+ 
+     ggml_backend_sched_synchronize(sched);
+ 
+@@ -2526,9 +2601,37 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
+     return true;
+ }
+ 
++ggml_backend_sched_t ggml_backend_sched_new_child(
++        ggml_backend_sched_t parent,
++        ggml_backend_t * backends,
++        ggml_backend_buffer_type_t * bufts,
++        int n_backends,
++        size_t graph_size,
++        bool parallel,
++        bool op_offload) {
++    GGML_ASSERT(parent && n_backends == parent->n_backends);
++
++    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, n_backends, graph_size, parallel, op_offload);
++
++    for (int i = 0; i < n_backends; i++) {
++        GGML_ASSERT(ggml_backend_get_device(sched->backends[i]) == ggml_backend_get_device(parent->backends[i]));
++        GGML_ASSERT(sched->bufts[i] == parent->bufts[i]);
++    }
++
++    ggml_gallocr_free(sched->galloc);
++    sched->galloc = ggml_gallocr_new_child(parent->galloc);
++
++    return sched;
++}
++
++bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
++    GGML_ASSERT(sched);
++    return sched->is_alloc && ggml_gallocr_can_reuse(sched->galloc);
++}
++
+ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     GGML_ASSERT(sched);
+-    GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
++    ggml_backend_sched_fit_graph(sched, graph);
+     GGML_ASSERT(!sched->is_alloc);
+ 
+     sched->cur_copy = sched->next_copy;
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 5b09dbc57..b48489f68 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -6,6 +6,7 @@
+ 
+ #include <cstdint>
+ #include <cstdlib>
++#include <cstring>
+ #include <memory>
+ 
+ #if defined(GGML_USE_HIP)
+@@ -1430,6 +1431,25 @@ struct ggml_tensor_extra_gpu {
+ struct ggml_cuda_graph;
+ struct ggml_cuda_stream_context;
+ 
++// [TAG_CONVERT_SCRATCH]
++// A producer node can also write its output converted to another type, for the matmuls that read it (now: q8_1 rows of a fused RMS_NORM -> MUL for MMVQ).
++// graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
++// The producer sets the op_params of the scratch when it writes converted rows. They are cleared at the end of the graph_compute call that wrote them: graph_optimize only sees the producer's split, so the scratch is freed after the last reader in that split and must not be read from a later split or evaluation.
++enum ggml_cuda_convert_param {
++    GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
++    GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
++};
++
++// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
++static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
++    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
++        return nullptr;
++    }
++    ggml_tensor * scratch = (ggml_tensor *) producer->extra;
++    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
++    return scratch;
++}
++
+ struct ggml_backend_cuda_context {
+     int device;
+     std::string name;
+@@ -1445,6 +1465,25 @@ struct ggml_backend_cuda_context {
+ 
+     int curr_stream_no = 0;
+ 
++    // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
++    std::vector<ggml_tensor *> convert_written;
++
++    // at the producer: nrows rows of type were written to the scratch
++    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
++        GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
++        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
++        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
++        convert_written.push_back(scratch);
++    }
++
++    // at the end of graph_compute: the rows are not valid outside the call that wrote them
++    void convert_scratch_clear() {
++        for (ggml_tensor * scratch : convert_written) {
++            memset(scratch->op_params, 0, sizeof(scratch->op_params));
++        }
++        convert_written.clear();
++    }
++
+ #ifdef USE_CUDA_GRAPH
+     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
+     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
+diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
+index 0039ae483..ea15eba03 100644
+--- a/ggml/src/ggml-cuda/concat.cu
++++ b/ggml/src/ggml-cuda/concat.cu
+@@ -12,71 +12,194 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
+                                                                              int64_t   ne02,
+                                                                              int64_t   ne0,
+                                                                              int64_t   ne1,
+-                                                                             int64_t   ne2) {
++                                                                             int64_t   ne2,
++                                                                             int64_t   ne3,
++                                                                             size_t    stride_x,
++                                                                             size_t    stride_y,
++                                                                             size_t    stride_dst) {
+     static_assert(dim >= 0 && dim <= 2, "dim must be in [0, 2]");
+ 
+     const int64_t n = ne0 * ne1 * ne2;
+ 
+     ggml_cuda_pdl_sync();
+-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x * gridDim.x) {
+-        if constexpr (dim == 0) {
+-            const int64_t row = i / ne0;
+-            const int64_t i0  = i - row * ne0;
++    for (int64_t i3 = blockIdx.y; i3 < ne3; i3 += gridDim.y) {
++        const T * x_slice   = x + i3 * stride_x;
++        const T * y_slice   = y + i3 * stride_y;
++        T *       dst_slice = dst + i3 * stride_dst;
+ 
+-            if (i0 < ne00) {
+-                dst[i] = x[row * ne00 + i0];
+-            } else {
+-                dst[i] = y[row * (ne0 - ne00) + (i0 - ne00)];
+-            }
+-        } else if constexpr (dim == 1) {
+-            const int64_t dst_plane  = ne0 * ne1;
+-            const int64_t src0_plane = ne0 * ne01;
+-            const int64_t src1_plane = dst_plane - src0_plane;
+-            const int64_t i2         = i / dst_plane;
+-            const int64_t i01        = i - i2 * dst_plane;
+-
+-            if (i01 < src0_plane) {
+-                dst[i] = x[i2 * src0_plane + i01];
+-            } else {
+-                dst[i] = y[i2 * src1_plane + (i01 - src0_plane)];
+-            }
+-        } else {
+-            const int64_t src0_size = ne0 * ne1 * ne02;
++        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x * gridDim.x) {
++            if constexpr (dim == 0) {
++                const int64_t row = i / ne0;
++                const int64_t i0  = i - row * ne0;
+ 
+-            if (i < src0_size) {
+-                dst[i] = x[i];
++                if (i0 < ne00) {
++                    dst_slice[i] = x_slice[row * ne00 + i0];
++                } else {
++                    dst_slice[i] = y_slice[row * (ne0 - ne00) + (i0 - ne00)];
++                }
++            } else if constexpr (dim == 1) {
++                const int64_t dst_plane  = ne0 * ne1;
++                const int64_t src0_plane = ne0 * ne01;
++                const int64_t src1_plane = dst_plane - src0_plane;
++                const int64_t i2         = i / dst_plane;
++                const int64_t i01        = i - i2 * dst_plane;
++
++                if (i01 < src0_plane) {
++                    dst_slice[i] = x_slice[i2 * src0_plane + i01];
++                } else {
++                    dst_slice[i] = y_slice[i2 * src1_plane + (i01 - src0_plane)];
++                }
+             } else {
+-                dst[i] = y[i - src0_size];
++                const int64_t src0_size = ne0 * ne1 * ne02;
++
++                if (i < src0_size) {
++                    dst_slice[i] = x_slice[i];
++                } else {
++                    dst_slice[i] = y_slice[i - src0_size];
++                }
+             }
+         }
+     }
+ }
+ 
+ template <typename T>
+-static void concat_cont_cuda(const T * x,
+-                             const T * y,
+-                             T *       dst,
+-                             int64_t   ne00,
+-                             int64_t   ne01,
+-                             int64_t   ne02,
+-                             int64_t   ne0,
+-                             int64_t   ne1,
+-                             int64_t   ne2,
+-                             int       dim,
+-                             cudaStream_t stream) {
+-    const int64_t n          = ne0 * ne1 * ne2;
+-    const int     num_blocks = (n + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
++static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++                             int dim, cudaStream_t stream) {
++    const T * x     = (const T *) src0->data;
++    const T * y     = (const T *) src1->data;
++    T *       dst_d = (T *) dst->data;
++
++    const int64_t ne00 = ggml_row_size(src0->type, src0->ne[0]) / sizeof(T);
++    const int64_t ne01 = src0->ne[1];
++    const int64_t ne02 = src0->ne[2];
++    const int64_t ne0  = ggml_row_size(dst->type, dst->ne[0]) / sizeof(T);
++    const int64_t ne1  = dst->ne[1];
++    const int64_t ne2  = dst->ne[2];
++    const int64_t ne3  = dst->ne[3];
++
++    const size_t stride_x   = src0->nb[3] / sizeof(T);
++    const size_t stride_y   = src1->nb[3] / sizeof(T);
++    const size_t stride_dst = dst->nb[3] / sizeof(T);
++    const int64_t n         = ne0 * ne1 * ne2;
++    const int64_t blocks_x  = (n + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
++    // Each block strides over additional slices when the outer extent exceeds the grid Y limit.
++    const dim3 grid(static_cast<unsigned int>(std::min<int64_t>(blocks_x, INT32_MAX)),
++                    static_cast<unsigned int>(std::min<int64_t>(ne3, 65535)));
+ 
+     if (dim == 0) {
+-        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
+-        ggml_cuda_kernel_launch(concat_cont<T, 0>, launch_params, x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2);
++        const ggml_cuda_kernel_launch_params launch_params(grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
++        ggml_cuda_kernel_launch(concat_cont<T, 0>, launch_params, x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
++                                stride_x, stride_y, stride_dst);
+         return;
+     }
+     if (dim == 1) {
+-        concat_cont<T, 1><<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2);
++        concat_cont<T, 1><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
++                                                                     stride_x, stride_y, stride_dst);
+         return;
+     }
+-    concat_cont<T, 2><<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2);
++    concat_cont<T, 2><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
++                                                                 stride_x, stride_y, stride_dst);
++}
++
++template <typename T, int dim>
++static __device__ __forceinline__ void concat_non_cont_copy_elem(
++        const char * __restrict__ src0,
++        const char * __restrict__ src1,
++              char * __restrict__ dst,
++           int64_t   ne00,
++           int64_t   ne01,
++           int64_t   ne02,
++           int64_t   ne03,
++          uint64_t   nb00,
++          uint64_t   nb01,
++          uint64_t   nb02,
++          uint64_t   nb03,
++          uint64_t   nb10,
++          uint64_t   nb11,
++          uint64_t   nb12,
++          uint64_t   nb13,
++          uint64_t   nb0,
++          uint64_t   nb1,
++          uint64_t   nb2,
++          uint64_t   nb3,
++           int64_t   i0,
++           int64_t   i1,
++           int64_t   i2,
++           int64_t   i3) {
++    static_assert(dim >= 0 && dim <= 3, "dim must be in [0, 3]");
++
++    bool is_src0 = false;
++    if constexpr (dim == 0) {
++        is_src0 = i0 < ne00;
++    } else if constexpr (dim == 1) {
++        is_src0 = i1 < ne01;
++    } else if constexpr (dim == 2) {
++        is_src0 = i2 < ne02;
++    } else {
++        is_src0 = i3 < ne03;
++    }
++
++    const T * x;
++    if (is_src0) {
++        x = (const T *) (src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
++    } else {
++        if constexpr (dim == 0) {
++            x = (const T *) (src1 + i3*nb13 + i2*nb12 + i1*nb11 + (i0 - ne00)*nb10);
++        } else if constexpr (dim == 1) {
++            x = (const T *) (src1 + i3*nb13 + i2*nb12 + (i1 - ne01)*nb11 + i0*nb10);
++        } else if constexpr (dim == 2) {
++            x = (const T *) (src1 + i3*nb13 + (i2 - ne02)*nb12 + i1*nb11 + i0*nb10);
++        } else {
++            x = (const T *) (src1 + (i3 - ne03)*nb13 + i2*nb12 + i1*nb11 + i0*nb10);
++        }
++    }
++
++    T * y = (T *) (dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*nb0);
++    *y = *x;
++}
++
++// Flat 1D non-contiguous kernel for small dst->ne[0] (<= CUDA_CONCAT_BLOCK_SIZE / 2),
++// avoiding mostly-idle thread blocks when rows are much shorter than the block size.
++template <typename T, int dim>
++static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
++    concat_non_cont_flat(
++        const char * __restrict__ src0,
++        const char * __restrict__ src1,
++              char * __restrict__ dst,
++           int64_t   ne00,
++           int64_t   ne01,
++           int64_t   ne02,
++           int64_t   ne03,
++          uint64_t   nb00,
++          uint64_t   nb01,
++          uint64_t   nb02,
++          uint64_t   nb03,
++          uint64_t   nb10,
++          uint64_t   nb11,
++          uint64_t   nb12,
++          uint64_t   nb13,
++          uint32_t   total,
++             uint3   ne0_fd,
++             uint3   ne1_fd,
++             uint3   ne2_fd,
++          uint64_t   nb0,
++          uint64_t   nb1,
++          uint64_t   nb2,
++          uint64_t   nb3) {
++    ggml_cuda_pdl_sync();
++    for (uint32_t idx = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (uint32_t) blockDim.x * gridDim.x) {
++        const uint2 dm0 = fast_div_modulo(idx,   ne0_fd);
++        const uint2 dm1 = fast_div_modulo(dm0.x, ne1_fd);
++        const uint2 dm2 = fast_div_modulo(dm1.x, ne2_fd);
++
++        concat_non_cont_copy_elem<T, dim>(
++            src0, src1, dst,
++            ne00, ne01, ne02, ne03,
++            nb00, nb01, nb02, nb03,
++            nb10, nb11, nb12, nb13,
++            nb0, nb1, nb2, nb3,
++            dm0.y, dm1.y, dm2.y, dm2.x);
++    }
+ }
+ 
+ // non-contiguous kernel (slow)
+@@ -110,33 +233,19 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+           uint64_t   nb1,
+           uint64_t   nb2,
+           uint64_t   nb3) {
+-    static_assert(dim >= 0 && dim <= 3, "dim must be in [0, 3]");
+-
+     const int64_t i1 = blockIdx.x;
+ 
+-    const T * x;
+-
+     // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
+     for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
+         for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
+             for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+-                if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+-                    x = (const T *)(src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
+-                } else {
+-                    if constexpr (dim == 0) {
+-                        x = (const T *)(src1 + i3*nb13 + i2*nb12 + i1*nb11 + (i0 - ne00)*nb10);
+-                    } else if constexpr (dim == 1) {
+-                        x = (const T *)(src1 + i3*nb13 + i2*nb12 + (i1 - ne01)*nb11 + i0*nb10);
+-                    } else if constexpr (dim == 2) {
+-                        x = (const T *)(src1 + i3*nb13 + (i2 - ne02)*nb12 + i1*nb11 + i0*nb10);
+-                    } else if constexpr (dim == 3) {
+-                        x = (const T *)(src1 + (i3 - ne03)*nb13 + i2*nb12 + i1*nb11 + i0*nb10);
+-                    }
+-                }
+-
+-                T * y = (T *)(dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*nb0);
+-
+-                *y = *x;
++                concat_non_cont_copy_elem<T, dim>(
++                    src0, src1, dst,
++                    ne00, ne01, ne02, ne03,
++                    nb00, nb01, nb02, nb03,
++                    nb10, nb11, nb12, nb13,
++                    nb0, nb1, nb2, nb3,
++                    i0, i1, i2, i3);
+             }
+         }
+     }
+@@ -145,18 +254,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+ template <typename T>
+ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
+     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
+-        const T * src0_d = (const T *) src0->data;
+-        const T * src1_d = (const T *) src1->data;
+-        T *       dst_d  = (T *) dst->data;
+-
+-        for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+-            concat_cont_cuda(
+-                    src0_d + i3*(src0->nb[3] / sizeof(T)),
+-                    src1_d + i3*(src1->nb[3] / sizeof(T)),
+-                    dst_d  + i3*( dst->nb[3] / sizeof(T)),
+-                    ggml_row_size(src0->type, src0->ne[0])/sizeof(T), src0->ne[1], src0->ne[2],
+-                    ggml_row_size(dst->type, dst->ne[0])/sizeof(T),  dst->ne[1],  dst->ne[2], dim, stream);
+-        }
++        concat_cont_cuda<T>(src0, src1, dst, dim, stream);
+     } else if (dim == 3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
+         const size_t size0 = ggml_nbytes(src0);
+         const size_t size1 = ggml_nbytes(src1);
+@@ -166,16 +264,36 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+     } else {
+         GGML_ASSERT(!ggml_is_quantized(src0->type));
+ 
+-        dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
++        const int64_t total_elems = ggml_nelements(dst);
++        const bool use_flat = dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2
++            && total_elems > 0
++            && total_elems <= INT32_MAX;
++
+         auto launch_kernel = [&](auto dim) {
+-            concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+-                (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+-                src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+-                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+-                src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+-                dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+-                dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
++            if (use_flat) {
++                const uint3 ne0_fd = init_fastdiv_values((uint64_t) dst->ne[0]);
++                const uint3 ne1_fd = init_fastdiv_values((uint64_t) dst->ne[1]);
++                const uint3 ne2_fd = init_fastdiv_values((uint64_t) dst->ne[2]);
++                const int flat_blocks = (int) std::min<int64_t>(
++                    (total_elems + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535);
++                concat_non_cont_flat<T, dim><<<flat_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
++                    (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
++                    src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
++                    src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
++                    src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
++                    (uint32_t) total_elems, ne0_fd, ne1_fd, ne2_fd,
++                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
++            } else {
++                dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
++                concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
++                    (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
++                    src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
++                    src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
++                    src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
++                    src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
++                    dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
++                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
++            }
+         };
+         switch (dim) {
+             case 0:
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index c9f212fbe..465825c70 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -997,7 +997,7 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
+ template <int ncols1>
+ __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+ static __global__ void flash_attn_mask_to_KV_max(
+-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33) {
++        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33) {
+     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
+     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
+ 
+@@ -1006,7 +1006,7 @@ static __global__ void flash_attn_mask_to_KV_max(
+     const int sequence = blockIdx.y;
+     const int jt       = blockIdx.x;
+ 
+-    mask += sequence*s33 + jt*ncols1*s31;
++    mask += fastmodulo(sequence, ne33)*s33 + jt*ncols1*s31;
+ 
+     __shared__ int buf_iw[WARP_SIZE];
+     if (tid < WARP_SIZE) {
+@@ -1476,7 +1476,7 @@ void launch_fattn(
+         KV_max.alloc(ne_KV_max);
+         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
+-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
++            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 343857579..9c56e7926 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -21,6 +21,7 @@
+ 
+ #include <cstring>
+ #include <initializer_list>
++#include <unordered_map>
+ 
+ // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
+ static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
+@@ -363,6 +364,16 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
+         return false;
+     }
+ 
++    // the fused kernel does not write rms_norm or mul, so they cannot be the weight or the freq factors
++    if (mul->src[0] == mul->src[1]) {
++        return false;
++    }
++    for (int i = 1; i < GGML_MAX_SRC; ++i) {
++        if (rope->src[i] == rms_norm || rope->src[i] == mul) {
++            return false;
++        }
++    }
++
+     //if rms norm is the B operand, then we don't handle broadcast
+     if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
+         return false;
+@@ -815,12 +826,13 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
+ }
+ 
+ // returns whether the write (out) nodes overwrite the read nodes in operation
++// may_alias is a src that the fused kernel reads completely before it writes over it
+ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+                                                  const int           node_idx,
+                                                  const int           node_count,
+                                                  const int *         out_nodes,
+                                                  const int           out_count,
+-                                                 const bool          is_topk_moe = false) {
++                                                 const ggml_tensor * may_alias = nullptr) {
+     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
+         const int64_t a_start = (int64_t) a->data;
+         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+@@ -836,11 +848,6 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+     };
+ 
+     bool is_ok = true;
+-    // one block reads all logits before it writes, so logits may alias the out nodes
+-    const ggml_tensor * logits_may_alias = nullptr;
+-    if (is_topk_moe && ggml_nrows(cgraph->nodes[node_idx]) <= TOPK_MOE_ROWS_PER_BLOCK) {
+-        logits_may_alias = cgraph->nodes[node_idx]->src[0];
+-    }
+ 
+     for (int i = 0; i < out_count; ++i) {
+         const ggml_tensor * dst = cgraph->nodes[out_nodes[i]];
+@@ -853,7 +860,7 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
+                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
+ 
+-                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias) {
++                if (!src || src->op == GGML_OP_NONE || src == may_alias) {
+                     continue;
+                 }
+ 
+@@ -1065,8 +1072,10 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
+ 
+         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
++            // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
++            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+             int out_nodes[] = { node_idx + 2 };
+-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
++            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
+         }
+     }
+ 
+@@ -1094,8 +1103,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+         const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
+ 
+         if (ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
++            // a block reads its row before it writes it, so the output may be the norm input itself but must not overlap it otherwise
++            const ggml_tensor * x = rms_norm->src[0];
++            const bool x_in_place = x->data == rope->data && ggml_are_same_stride(x, rope);
+             int out_nodes[] = { node_idx + 2 };
+-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
++            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, x_in_place ? x : nullptr);
+         }
+         return false;
+     }
+@@ -2029,6 +2041,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+             const ggml_tensor * denom   = nullptr;
+             const ggml_tensor * scale   = nullptr;
+ 
++            // one block reads all logits before it writes, so logits may alias the out nodes
++            const ggml_tensor * logits_may_alias = ggml_nrows(node) <= TOPK_MOE_ROWS_PER_BLOCK ? logits : nullptr;
++
+             if (!args.delayed_softmax) {
+                 int out_nodes[2];  // nodes which can't be elided
+ 
+@@ -2068,7 +2083,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+ 
+                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+                         ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
+-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
++                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
+                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                     return ops.size() - 1;
+                 }
+@@ -2083,7 +2098,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 int out_nodes[2] = { i + 1, i + 5 };
+                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+                         ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids) &&
+-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
++                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
+                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                     return ops.size() - 1;
+                 }
+@@ -2591,3 +2606,122 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+         }
+     }
+ }
++
++// [TAG_CONVERT_SCRATCH]
++// the producer of src1: src1 itself or the source of a view/reshape of all of it
++static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
++    if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
++        return src1->view_src;
++    }
++    return src1;
++}
++
++const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
++    if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
++        return nullptr;
++    }
++
++    const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
++    const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
++    if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
++            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
++        return nullptr;
++    }
++
++    // written in the current graph_compute call, for all rows of src1
++    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
++            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
++        return nullptr;
++    }
++
++    return scratch->data;
++}
++
++// A fused kernel at node j can write the dst of later nodes (bias, GLU, shared expert) while it reads src1.
++// Keep the scratch alive over the nodes that depend on j, so those dsts do not overlap it.
++static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
++    constexpr int horizon = 8;
++
++    const ggml_tensor * chain[horizon + 1] = { cgraph->nodes[j] };
++    int n_chain = 1;
++    int end     = j;
++
++    for (int k = j + 1; k < cgraph->n_nodes && k <= j + horizon; ++k) {
++        const ggml_tensor * node = cgraph->nodes[k];
++        bool depends = false;
++        for (int s = 0; s < GGML_MAX_SRC && !depends; ++s) {
++            for (int c = 0; c < n_chain && !depends; ++c) {
++                depends = node->src[s] != nullptr && (node->src[s] == chain[c] || node->src[s]->view_src == chain[c]);
++            }
++        }
++        if (depends) {
++            chain[n_chain++] = node;
++            end = k;
++        }
++    }
++
++    return end;
++}
++
++void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
++        return env == nullptr || atoi(env) != 0;
++    }();
++
++    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
++    struct producer_info {
++        int norm; // the RMS_NORM, the MUL is norm + 1
++        int last; // the last node that may read the converted rows, -1 if none
++    };
++    std::unordered_map<const ggml_tensor *, producer_info> producers;
++
++    for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
++        ggml_tensor * node = cgraph->nodes[i];
++        ggml_tensor * mul  = cgraph->nodes[i + 1];
++        if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
++            continue;
++        }
++        // a link left from an earlier split of the same graph
++        mul->extra = nullptr;
++
++        // only checks that do not depend on the batch size, the norm kernel checks the rest
++        const int64_t ne0 = mul->ne[0];
++        if (!enabled || mul->type != GGML_TYPE_F32 || ne0 % QK8_1 != 0 || ne0 > 4*4096) { // Kimi port: F32 only
++            continue;
++        }
++        producers[mul] = { i, -1 };
++    }
++
++    if (producers.empty()) {
++        return;
++    }
++
++    for (int j = 0; j < cgraph->n_nodes; ++j) {
++        const ggml_tensor * node = cgraph->nodes[j];
++        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
++            continue;
++        }
++        const ggml_tensor * src0 = node->src[0];
++        const ggml_tensor * src1 = node->src[1];
++        if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
++            continue;
++        }
++        auto it = producers.find(ggml_cuda_convert_producer(src1));
++        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
++            it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
++        }
++    }
++
++    for (auto & [producer, info] : producers) {
++        if (info.last < 0) {
++            continue;
++        }
++        // sized for the largest MMVQ batch, so the size does not depend on the batch size
++        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
++        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
++        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
++        const_cast<ggml_tensor *>(producer)->extra = scratch;
++        scratch->extra = const_cast<ggml_tensor *>(producer);
++    }
++}
+diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
+index c214fe56e..73826b5c9 100644
+--- a/ggml/src/ggml-cuda/fusion.cuh
++++ b/ggml/src/ggml-cuda/fusion.cuh
+@@ -11,3 +11,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+ 
+ // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
+ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
++
++// [TAG_CONVERT_SCRATCH] reserve the converted copy of producer outputs read by quantized matmuls (called from graph_optimize)
++void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
++
++// [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
++const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
+index 09b7f02b8..fd6adacbe 100644
+--- a/ggml/src/ggml-cuda/getrows.cu
++++ b/ggml/src/ggml-cuda/getrows.cu
+@@ -13,7 +13,7 @@ static __global__ void k_get_rows(
+ 
+     ggml_cuda_pdl_sync();
+     for (int64_t z = blockIdx.z; z < ne11*(int64_t)ne12_fdv.z; z += gridDim.z) {
+-        for (int64_t i00 = 2*(blockIdx.y*blockDim.x + threadIdx.x); i00 < ne00; i00 += gridDim.y*blockDim.x) {
++        for (int64_t i00 = 2*(blockIdx.y*blockDim.x + threadIdx.x); i00 < ne00; i00 += 2*gridDim.y*blockDim.x) {
+             // The x and y dimensions of the grid are swapped because the maximum allowed grid size for x is higher.
+             const int i10 =  blockIdx.x;
+             const uint2 dm  = fast_div_modulo((uint32_t)z, ne12_fdv);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d434736dc..b1575aa29 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3364,6 +3364,11 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+         ggml_cuda_graph::node_properties prop = {};
+         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
+ 
++        // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
++        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
++            prop.extra_data = scratch->data;
++        }
++
+         for (int j = 0; j < GGML_MAX_SRC; ++j) {
+             if (cgraph->nodes[i]->src[j]) {
+                 prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
+@@ -3771,6 +3776,13 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+ #endif // USE_CUDA_GRAPH
+ 
+ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
++    // [TAG_CONVERT_SCRATCH] converted rows are valid only inside the graph_compute call that wrote them.
++    // Kimi port of #34122: cleared on every exit of this call (upstream clears after the evaluation), so the
++    // stage stitches that change the evaluation call keep the same rule.
++    struct convert_scratch_guard {
++        ggml_backend_cuda_context * ctx;
++        ~convert_scratch_guard() { ctx->convert_scratch_clear(); }
++    } convert_guard{(ggml_backend_cuda_context *) backend->context};
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
+@@ -3863,10 +3875,20 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
+ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
++    static bool enable_graph_optimization = [] {
++        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
++        return env != nullptr && atoi(env) == 1;
++    }();
++
+     if (!ggml_cuda_fusion_disabled()) {
+         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
+         // TODO: consolidate fusion paths in graph_optimize and graph_compute
+         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
++
++        // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
++        if (!enable_graph_optimization) {
++            ggml_cuda_convert_add_scratch(cgraph, params);
++        }
+     }
+ 
+ #ifdef USE_CUDA_GRAPH
+@@ -3878,11 +3900,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+     GGML_UNUSED(cgraph);
+ #endif
+ 
+-    static bool enable_graph_optimization = [] {
+-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
+-        return env != nullptr && atoi(env) == 1;
+-    }();
+-
+     if (!enable_graph_optimization) {
+         return;
+     }
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index a4e8d73e6..60b591175 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -64,6 +64,7 @@ struct ggml_cuda_graph {
+         void *   node_src_data_ptrs[GGML_MAX_SRC];
+         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
++        void *   extra_data;
+     };
+     std::vector<node_properties> node_props;
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index fad806d76..7668f7aef 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,5 +1,6 @@
+ #include "mmvq.cuh"
+ #include "quantize.cuh"
++#include "fusion.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+ 
+@@ -1632,12 +1633,16 @@ void ggml_cuda_mul_mat_vec_q(
+     }
+ 
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+-    {
++    // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
++    const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
++    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
++    if (src1_q8_1_d == nullptr) {
++        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+         const int64_t s11 = src1->nb[1] / ts_src1;
+         const int64_t s12 = src1->nb[2] / ts_src1;
+         const int64_t s13 = src1->nb[3] / ts_src1;
+         quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++        src1_q8_1_d = src1_q8_1.get();
+     }
+ 
+     const int64_t s01 = src0->nb[1] / ts_src0;
+@@ -1663,7 +1668,7 @@ void ggml_cuda_mul_mat_vec_q(
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
+     mul_mat_vec_q_switch_type(
+-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
++        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index f6462713c..ac6c1b6e6 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -122,8 +122,18 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
+     }
+ }
+ 
++// converted copy of dst, see [TAG_CONVERT_SCRATCH]; strides in blocks
++template <typename T_convert>
++struct rms_norm_convert_dst {
++    T_convert * data           = nullptr;
++    int64_t     stride_row     = 0;
++    int64_t     stride_channel = 0;
++    int64_t     stride_sample  = 0;
++};
++
+ // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
+-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float>
++// T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
++template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
+ static __global__ void rms_norm_f32(const T *     x,
+                                     T *           dst,
+                                     const int     ncols,
+@@ -149,7 +159,9 @@ static __global__ void rms_norm_f32(const T *     x,
+                                     const uint3   add_nrows_packed     = make_uint3(0, 0, 0),
+                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
+                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
+-                                    const float   scale_out            = 1.0f) {
++                                    const float   scale_out            = 1.0f,
++                                    const rms_norm_convert_dst<T_convert> convert = {}) {
++    constexpr bool do_convert = !std::is_void_v<T_convert>;
+     ggml_cuda_pdl_lc();
+     const int nrows = gridDim.x;
+     const int row   = blockIdx.x;
+@@ -157,6 +169,8 @@ static __global__ void rms_norm_f32(const T *     x,
+ 
+     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
+     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
++    static_assert(!do_convert || std::is_same_v<T_convert, block_q8_1>, "only q8_1 conversion is supported");
++    static_assert(!do_convert || (do_vec && block_size % 8 == 0), "q8_1 output needs the vec path, 8 lanes per block");
+ 
+     extern __shared__ float s_sum[];
+ 
+@@ -228,6 +242,58 @@ static __global__ void rms_norm_f32(const T *     x,
+                             r.w *= scale_out;
+                         }
+                         rms_norm_store4(dstc, i, r);
++                        if constexpr (do_convert) {
++                            xs[k] = r;
++                        }
++                    }
++                }
++
++                if constexpr (do_convert) {
++                    block_q8_1 * q8c = convert.data + sample*convert.stride_sample + channel*convert.stride_channel + row*convert.stride_row;
++
++                    // one q8_1 block = 8 float4 on 8 consecutive lanes; ncols4 % 8 == 0, so a group agrees on i < ncols4
++#pragma unroll
++                    for (int k = 0; k < vpt; k++) {
++                        const int  i     = tid + k*block_size;
++                        const bool valid = i < ncols4;
++
++                        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                        if (valid) {
++                            // quantize the value after the cast to T
++                            v = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].y)),
++                                            ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
++                        }
++
++                        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
++                        amax = warp_reduce_max<8>(amax);
++
++                        const float d = amax / 127.0f;
++                        const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
++                        const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
++                        const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
++                        const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
++
++                        const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
++
++                        if (valid) {
++                            block_q8_1 * b = q8c + i/8;
++                            char4 qv;
++                            qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
++                            ((char4 *) b->qs)[i % 8] = qv;
++                            if (i % 8 == 0) {
++                                b->ds = make_half2(d, d * sum);
++                            }
++                        }
++                    }
++
++                    // zero padding blocks, as quantize_q8_1 writes them
++                    for (int ib = ncols/QK8_1 + tid; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1; ib += block_size) {
++                        block_q8_1 * b = q8c + ib;
++#pragma unroll
++                        for (int j = 0; j < QK8_1/4; ++j) {
++                            ((int *) b->qs)[j] = 0;
++                        }
++                        b->ds = make_half2(0.0f, 0.0f);
+                     }
+                 }
+             } else {
+@@ -492,16 +558,17 @@ static void group_norm_f32_cuda(
+     do { \
+         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
+         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
+-        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add>, launch_params, \
++        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert>, launch_params, \
+             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
+             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
+             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
+             add, add_stride_row, add_stride_channel, add_stride_sample, \
+-            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out); \
++            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert); \
+     } while (0)
+ 
+-template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T>
+-static void rms_norm_f32_dispatch(
++// returns false (and launches nothing) only with T_convert when the row does not take the vec path
++template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, typename T>
++static bool rms_norm_f32_dispatch(
+         const dim3     blocks_num,
+         const ggml_tensor * x_t,   T * dst,       const int ncols, const int nchannels, const int nsamples,
+         const int64_t  stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps,
+@@ -509,7 +576,7 @@ static void rms_norm_f32_dispatch(
+         const uint3    mul_ncols_packed, const uint3 mul_nrows_packed, const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
+         const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
+         const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
+-        cudaStream_t   stream, const float scale_out = 1.0f) {
++        cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {}) {
+     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
+     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
+ 
+@@ -530,7 +597,25 @@ static void rms_norm_f32_dispatch(
+     }
+ 
+     const int n4 = ncols / 4;
+-    if (vec) {
++    if constexpr (!std::is_void_v<T_convert>) {
++        if (!vec || ncols % QK8_1 != 0 || n4 > 4096) {
++            return false;
++        }
++        if (n4 <= 32) {
++            RMS_NORM_LAUNCH(32,   1, true);
++        } else if (n4 <= 128) {
++            RMS_NORM_LAUNCH(128,  1, true);
++        } else if (n4 <= 256) {
++            RMS_NORM_LAUNCH(256,  1, true);
++        } else if (n4 <= 512) {
++            RMS_NORM_LAUNCH(512,  1, true);
++        } else if (n4 <= 1024) {
++            RMS_NORM_LAUNCH(1024, 1, true);
++        } else {
++            RMS_NORM_LAUNCH(1024, 4, true);
++        }
++        return true;
++    } else if (vec) {
+         if (n4 <= 32) {
+             RMS_NORM_LAUNCH(32,   1, true);
+         } else if (n4 <= 128) {
+@@ -551,6 +636,7 @@ static void rms_norm_f32_dispatch(
+     } else {
+         RMS_NORM_LAUNCH(1024, 1, false);
+     }
++    return true;
+ }
+ #undef RMS_NORM_LAUNCH
+ 
+@@ -567,8 +653,9 @@ static void rms_norm_f32_cuda(
+         stream, scale_out);
+ }
+ 
++// with convert.data set: launches only if the q8_1 rows can be written too, returns whether it launched
+ template <typename T>
+-static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
++static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
+                                   const ggml_tensor * mul_t,
+                                   const ggml_tensor * add_t,
+                                   T                 * dst,
+@@ -594,11 +681,13 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
+                                   const uint32_t add_nchannels,
+                                   const uint32_t add_nsamples,
+                                   const float    eps,
+-                                  cudaStream_t   stream) {
++                                  cudaStream_t   stream,
++                                  const rms_norm_convert_dst<block_q8_1> & convert = {}) {
+     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
+     if (mul_t == nullptr) {
++        GGML_ASSERT(convert.data == nullptr);
+         rms_norm_f32_cuda(x_t, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
+-        return;
++        return true;
+     }
+     const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
+     const uint3 mul_nrows_packed     = init_fastdiv_values(mul_nrows);
+@@ -606,6 +695,15 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
+     const uint3 mul_nsamples_packed  = init_fastdiv_values(mul_nsamples);
+     const uint3 zero_packed          = make_uint3(0, 0, 0);
+ 
++    if (convert.data != nullptr) {
++        GGML_ASSERT(add_t == nullptr);
++        return rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, block_q8_1>(
++            blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
++            mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
++            mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
++            nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream, 1.0f, convert);
++    }
++
+     if (add_t == nullptr) {
+         rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false>(
+             blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
+@@ -634,6 +732,7 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
+                 add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, stream);
+         }
+     }
++    return true;
+ }
+ 
+ // calls launch with the data of dst as float * or nv_bfloat16 *, the output types of the RMS_NORM kernels
+@@ -887,6 +986,38 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int mul_nchannels = mul_src->ne[2];
+     const int mul_nsamples  = mul_src->ne[3];
+ 
++    // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize
++    ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_tensor);
++    if (scratch != nullptr && ctx.curr_stream_no == 0) {
++        const int64_t nrows = ne01*ne02*ne03;
++
++        rms_norm_convert_dst<block_q8_1> convert;
++        convert.data           = (block_q8_1 *) scratch->data;
++        convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
++        convert.stride_channel = convert.stride_row*ne01;
++        convert.stride_sample  = convert.stride_channel*ne02;
++
++        if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
++                ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
++            // Kimi port of #34122: F32 rows only, the BF16 variant of the converting kernel is not built
++            bool written = false;
++            if (mul_tensor->type == GGML_TYPE_F32) {
++                written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, (float *) mul_tensor->data,
++                                      ne00, ne01, ne02, ne03,
++                                      /*s00*/ s01, s02, s03,
++                                      /*mul_s00*/ mul_s01, mul_s02, mul_s03,
++                                      mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
++                                      /*add_s00*/ 0, 0, 0,
++                                      0, 0, 0, 0,
++                                      eps, stream, convert);
++            }
++            if (written) {
++                ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
++                return;
++            }
++        }
++    }
++
+     rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
+         rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
+                               ne00, ne01, ne02, ne03,
+diff --git a/ggml/src/ggml-cuda/reduce_rows.cuh b/ggml/src/ggml-cuda/reduce_rows.cuh
+index 111fd838a..80cae88f6 100644
+--- a/ggml/src/ggml-cuda/reduce_rows.cuh
++++ b/ggml/src/ggml-cuda/reduce_rows.cuh
+@@ -33,6 +33,27 @@ static __device__ __forceinline__ float reduce_row_f32(const float * x, const in
+     return sum;
+ }
+ 
++#define CUDA_REDUCE_ROWS_SHORT_NCOLS 8
++
++template <bool norm>
++static __global__ void reduce_rows_f32_short(const float * x_ptr, float * dst_ptr, const int ncols, const int64_t nrows) {
++    const int64_t row = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++
++    ggml_cuda_pdl_sync();
++    if (row >= nrows) {
++        return;
++    }
++
++    const float * GGML_CUDA_RESTRICT x = x_ptr + row*ncols;
++
++    float sum = 0.0f;
++    for (int i = 0; i < ncols; ++i) {
++        sum += x[i];
++    }
++
++    dst_ptr[row] = norm ? sum / ncols : sum;
++}
++
+ // Row reduction kernel template - compute sum (norm=false) or mean (norm=true)
+ template <bool norm>
+ static __global__ void reduce_rows_f32(const float * x_ptr, float * dst_ptr, const int ncols) {
+diff --git a/ggml/src/ggml-cuda/softmax.cu b/ggml/src/ggml-cuda/softmax.cu
+index 18929fcd9..3d9465391 100644
+--- a/ggml/src/ggml-cuda/softmax.cu
++++ b/ggml/src/ggml-cuda/softmax.cu
+@@ -142,6 +142,64 @@ static __global__ void soft_max_f32(
+     }
+ }
+ 
++#define CUDA_SOFT_MAX_SHORT_NCOLS 8
++
++template <typename T>
++static __global__ void soft_max_f32_short(
++        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p,
++        const uint3 ne01_fdv, const uint3 ne02_fdv, const uint3 ne12_fdv, const uint3 ne13_fdv) {
++    const uint32_t rowx = blockIdx.x*blockDim.x + threadIdx.x;
++    if (rowx >= p.nrows_x) {
++        return;
++    }
++
++    const uint32_t i012 = fastdiv(rowx, ne01_fdv);
++    const uint32_t i01  = rowx - i012*ne01_fdv.z;
++    const uint32_t i03  = fastdiv(i012, ne02_fdv);
++    const uint32_t i02  = i012 - i03*ne02_fdv.z;
++
++    const uint32_t i12 = fastmodulo(i02, ne12_fdv);
++    const uint32_t i13 = fastmodulo(i03, ne13_fdv);
++
++    const int ncols = p.ncols;
++
++    x    += (int64_t) rowx*ncols;
++    mask += (i01*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
++    dst  += (int64_t) rowx*ncols;
++
++    const float slope = get_alibi_slope(p.max_bias, i02, p.n_head_log2, p.m0, p.m1);
++
++    float vals[CUDA_SOFT_MAX_SHORT_NCOLS];
++    float max_val = sinks ? sinks[i02] : -INFINITY;
++
++#pragma unroll
++    for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
++        if (col < ncols) {
++            vals[col] = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
++            max_val = max(max_val, vals[col]);
++        }
++    }
++
++    float sum = sinks ? expf(sinks[i02] - max_val) : 0.0f;
++
++#pragma unroll
++    for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
++        if (col < ncols) {
++            vals[col] = expf(vals[col] - max_val);
++            sum += vals[col];
++        }
++    }
++
++    const float inv_sum = 1.0f / sum;
++
++#pragma unroll
++    for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
++        if (col < ncols) {
++            dst[col] = vals[col]*inv_sum;
++        }
++    }
++}
++
+ template <int n_elem_per_thread = 0>
+ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __restrict__ x,
+                                                                 float * __restrict__ dst,
+@@ -392,6 +450,15 @@ static void soft_max_f32_cuda(const float *                                x,
+     int nth = WARP_SIZE;
+     const int64_t ncols_x = params.ncols;
+ 
++    if (ncols_x <= CUDA_SOFT_MAX_SHORT_NCOLS && params.nrows_x <= INT_MAX) {
++        const uint3 ne01_fdv = init_fastdiv_values(params.ne01);
++        const uint3 ne02_fdv = init_fastdiv_values(params.ne02);
++        const uint3 ne12_fdv = init_fastdiv_values(params.ne12);
++        const uint3 ne13_fdv = init_fastdiv_values(params.ne13);
++        soft_max_f32_short<<<(params.nrows_x + 255) / 256, 256, 0, stream>>>(x, mask, sinks, dst, params, ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
++        return;
++    }
++
+     while (nth < ncols_x && nth < CUDA_SOFT_MAX_BLOCK_SIZE) nth *= 2;
+     const dim3 block_dims(nth,     1, 1);
+     const dim3 block_nums(params.ne01, params.ne02, params.ne03);
+diff --git a/ggml/src/ggml-cuda/sumrows.cu b/ggml/src/ggml-cuda/sumrows.cu
+index aa8342b5f..a436078e5 100644
+--- a/ggml/src/ggml-cuda/sumrows.cu
++++ b/ggml/src/ggml-cuda/sumrows.cu
+@@ -4,6 +4,13 @@
+ void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, cudaStream_t stream) {
+     const int  id  = ggml_cuda_get_device();
+     const int  nsm = ggml_cuda_info().devices[id].nsm;
++    if (ncols <= CUDA_REDUCE_ROWS_SHORT_NCOLS) {
++        const dim3 block_dims(256, 1, 1);
++        const dim3 block_nums((nrows + 255) / 256, 1, 1);
++        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
++        ggml_cuda_kernel_launch(reduce_rows_f32_short</*norm=*/false>, launch_params, x, dst, ncols, (int64_t) nrows);
++        return;
++    }
+     const dim3 block_nums(nrows, 1, 1);
+     if ((nrows / nsm) < 2) {
+         const dim3 block_dims(512, 1, 1);
+diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
+index 0499b7660..4987fd857 100644
+--- a/ggml/src/ggml-impl.h
++++ b/ggml/src/ggml-impl.h
+@@ -832,6 +832,11 @@ static inline bool ggml_can_fuse_subgraph(const struct ggml_cgraph * cgraph,
+     return ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, outputs, num_outputs);
+ }
+ 
++struct ggml_gallocr;
++
++// true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
++bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 35308bf3e..9b829be17 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -234,6 +234,9 @@ llama_context::llama_context(
+ 
+     cparams.ctx_other = nullptr;
+ 
++    // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
++    ctx_parent = params.ctx_other;
++
+     // TODO: more generic
+     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+         if (params.ctx_other == nullptr) {
+@@ -644,12 +647,25 @@ llama_context::llama_context(
+             sampling.token_ids_full_vocab[i] = i;
+         }
+     }
++
++    // registered last, so that a constructor that throws leaves no dangling child in the parent
++    if (sched_child) {
++        ctx_parent->ctx_children.push_back(this);
++    }
+ }
+ 
+ llama_context::~llama_context() {
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
++    // the children allocate their graphs in the compute buffers of this context, they must be freed first
++    GGML_ASSERT(ctx_children.empty());
++
++    if (sched_child) {
++        auto & children = ctx_parent->ctx_children;
++        children.erase(std::remove(children.begin(), children.end(), this), children.end());
++    }
++
+     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
+     if (!model.no_alloc() && !opt_ctx) {
+         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+@@ -661,6 +677,10 @@ llama_context::~llama_context() {
+             if (size_exp == size_act) {
+                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
+                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
++            } else if ((sched_child || !ctx_children.empty()) && size_act > size_exp) {
++                // shared compute buffers also fit the graphs of the parent or child contexts
++                LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, shared with the parent or child contexts, expectation %8.4f MiB\n",
++                    __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
+             } else {
+                 LLAMA_LOG_WARN("%s: %10s compute buffer size of %8.4f MiB, does not match expectation of %8.4f MiB\n",
+                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
+@@ -786,16 +806,84 @@ void llama_context::sched_new(const sched_params & params) {
+         return;
+     }
+ 
+-    sched.reset(ggml_backend_sched_new(
+-            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
++    // a draft context becomes a child of its parent when its first scheduler is created
++    llama_context * parent = sched == nullptr ? sched_shared_parent() : nullptr;
++
++    // the children allocate their graphs in the compute buffers of this scheduler, and a child in the ones of its parent:
++    // neither is replaced (only a pipeline parallelism fallback replaces a scheduler, and both run without it)
++    GGML_ASSERT(!sched || (ctx_children.empty() && !sched_child));
++
++    ggml_backend_sched_t sched_next = parent != nullptr
++        ? ggml_backend_sched_new_child(parent->sched.get(),
++                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
++        : ggml_backend_sched_new(
++                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
++
++    sched.reset(sched_next);
+ 
+     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+ 
++    if (parent != nullptr) {
++        sched_child = true;
++
++        LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
++
++        // the first reservation can grow the shared compute buffers
++        sched_sync_family();
++    }
++
+     sched_params_cur = params;
+ }
+ 
++// a context with a parent (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
++// time as it, so it can allocate its graphs in the compute buffers of the parent
++llama_context * llama_context::sched_shared_parent() const {
++    llama_context * parent = ctx_parent;
++    if (parent == nullptr) {
++        return nullptr;
++    }
++
++    {
++        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
++        if (env && atoi(env) == 0) {
++            return nullptr;
++        }
++    }
++
++    // pipeline parallelism keeps several copies of the split inputs in flight
++    bool ok = parent->sched != nullptr && !cparams.pipeline_parallel && !parent->get_cparams().pipeline_parallel &&
++            parent->backend_ptrs.size() == backend_ptrs.size();
++
++    for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
++        ok = ggml_backend_get_device(backend_ptrs[i]) == ggml_backend_get_device(parent->backend_ptrs[i]) &&
++            backend_buft[i] == parent->backend_buft[i];
++    }
++
++    if (!ok) {
++        LLAMA_LOG_INFO("%s: the parent context uses other backends, not sharing its compute buffers\n", __func__);
++        return nullptr;
++    }
++
++    return parent;
++}
++
++void llama_context::sched_sync_family() {
++    llama_context * root = sched_child ? ctx_parent : this;
++    if (root != this) {
++        ggml_backend_sched_synchronize(root->sched.get());
++    }
++    for (llama_context * child : root->ctx_children) {
++        if (child != this) {
++            ggml_backend_sched_synchronize(child->sched.get());
++        }
++    }
++}
++
+ void llama_context::sched_reserve() {
++    // the contexts that share the compute buffers must be done with them, before this context uses or grows them
++    sched_sync_family();
++
+     if (!sched_need_reserve) {
+         return;
+     }
+@@ -1838,7 +1926,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    // the graph is no longer allocated if a context that shares the compute buffers reallocated them
++    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+@@ -4154,7 +4243,8 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
+             ret[buft].compute += backend_buf_exp_size[i];
+         }
+-    } else {
++    } else if (!sched_child) {
++        // the compute buffers shared with the parent context are counted by the parent
+         for (const auto & backend_ptr : backends) {
+             ggml_backend_t             backend = backend_ptr.get();
+             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3e3921c7d..894d517ea 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -302,17 +302,22 @@ private:
+         bool   parallel   = false;
+         bool   op_offload = false;
+ 
+-        // a scheduler can serve any graph of up to max_nodes nodes
++        // a scheduler grows to fit larger graphs, max_nodes only sizes a new one
+         bool can_reuse(const sched_params & other) const {
+             return parallel   == other.parallel
+-                && op_offload == other.op_offload
+-                && max_nodes  <= other.max_nodes;
++                && op_offload == other.op_offload;
+         }
+     };
+ 
+     // create a new backend scheduler with the given parameters, unless the current one can be reused
+     void sched_new(const sched_params & params);
+ 
++    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
++    llama_context * sched_shared_parent() const;
++
++    // wait until the parent and the other children, which share the compute buffers, are done with them
++    void sched_sync_family();
++
+     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
+     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+ 
+@@ -403,6 +408,15 @@ private:
+ 
+     ggml_backend_sched_ptr sched;
+ 
++    // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
++    llama_context * ctx_parent = nullptr;
++
++    // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
++    bool sched_child = false;
++
++    // the contexts whose scheduler is a child of the scheduler of this context
++    std::vector<llama_context *> ctx_children;
++
+     sched_params sched_params_cur;
+ 
+     bool sched_need_reserve = true;
+diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
+index 21a018c8c..db00050ca 100644
+--- a/src/llama-grammar.cpp
++++ b/src/llama-grammar.cpp
+@@ -529,6 +529,9 @@ const char * llama_grammar_parser::parse_sequence(
+     // use UINT64_MAX as the empty value because we aligned to the proper uint64_t type so -1 can't be used
+     // (though it's technically the same as -1 now)
+     auto handle_repetitions = [&](uint64_t min_times, uint64_t max_times) {
++        if (min_times > max_times) {
++            throw std::runtime_error("min_times cannot be greater than max_times");
++        }
+         bool no_max = max_times == UINT64_MAX;
+         if (last_sym_start == rule.size()) {
+             throw std::runtime_error(std::string("expecting preceding item to */+/?/{ at ") + pos);
+diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
+index 012d42bf3..c6735b064 100644
+--- a/src/models/dspark.cpp
++++ b/src/models/dspark.cpp
+@@ -206,13 +206,13 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
+         return ggml_get_rows(ctx0, tok_embd, inp_tokens);
+     }
+ 
+-    ggml_tensor * anchors = ggml_view_2d(ctx0, inp_tokens, 1, n_blocks, (size_t) block_drafts * inp_tokens->nb[0], 0);
+-    anchors = ggml_get_rows(ctx0, tok_embd, ggml_cont_1d(ctx0, anchors, n_blocks));
++    // look up the whole block and view the anchor rows
++    ggml_tensor * embd = ggml_get_rows(ctx0, tok_embd, inp_tokens);
++    ggml_tensor * cur  = ggml_view_3d(ctx0, embd, n_embd, 1, n_blocks, embd->nb[1], (size_t) block_drafts * embd->nb[1], 0);
+     if (model.tok_norm) {
+-        anchors = g.build_norm(anchors, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
++        cur = g.build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+     }
+ 
+-    ggml_tensor * cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, n_blocks);
+     if (block_drafts > 1) {
+         ggml_tensor * masks = ggml_view_3d(ctx0, model.dspark_mask_embd, n_embd, block_drafts - 1, 1,
+                 model.dspark_mask_embd->nb[1], model.dspark_mask_embd->nb[2], 0);
+diff --git a/tests/test-alloc.cpp b/tests/test-alloc.cpp
+index 6f86a5865..0362cc8fe 100644
+--- a/tests/test-alloc.cpp
++++ b/tests/test-alloc.cpp
+@@ -25,6 +25,8 @@ struct dummy_backend_context {
+     bool custom_alloc_buffer_n_called   = false;
+     bool custom_get_alloc_size_n_called = false;
+ 
++    size_t peak = 0; // largest allocated_total() after an allocation
++
+     size_t allocated_total() const {
+         size_t n = 0;
+         for (ggml_backend_buffer_t buf : buffers) {
+@@ -44,6 +46,7 @@ static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend
+     dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
+     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
+     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
++    ctx->peak                      = std::max(ctx->peak, ctx->allocated_total());
+     return buffer;
+ }
+ 
+@@ -1167,6 +1170,64 @@ static void test_buft_get_alloc_size_n_does_not_allocate() {
+     GGML_ASSERT(x[1]->data == nullptr);
+ }
+ 
++static void test_sched_grow_graph_size() {
++    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
++    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
++    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
++    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
++
++    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
++
++    auto [ctx_w, graph_w, ctx_w_ptr] = make_context();
++    ggml_tensor * w = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 16);
++    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, bufts[0]));
++
++    ggml_init_params params{};
++    params.mem_size = 360 * ggml_tensor_overhead() + 3 * ggml_graph_overhead();
++    params.no_alloc = true;
++    ggml_context_ptr ctx_ptr(ggml_init(params));
++    ggml_context * ctx = ctx_ptr.get();
++
++    // w is used on the other backend: the split puts a copy of w in the context buffer that the growth frees
++    ggml_tensor * y = ggml_add(ctx, make_input_1d(ctx, 16), w);
++    ggml_cgraph * small = ggml_new_graph(ctx);
++    ggml_build_forward_expand(small, y);
++    ggml_backend_sched_reset(sched.get());
++    ggml_backend_sched_set_tensor_backend(sched.get(), y, backends[1]);
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), small));
++
++    ggml_tensor * x = ggml_add(ctx, make_input_1d(ctx, 16), w);
++    ggml_backend_sched_set_tensor_backend(sched.get(), x, backends[1]);
++    for (int i = 0; i < 40; i++) {
++        x = ggml_scale(ctx, x, 2.0f);
++    }
++    ggml_cgraph * big = ggml_new_graph(ctx);
++    ggml_build_forward_expand(big, x);
++    GGML_ASSERT(big->n_nodes + big->n_leafs > 16);
++
++    // no reset since the previous graph: the copy of w is still in the hash table
++    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), big));
++
++    x = make_input_1d(ctx, 16);
++    ggml_tensor * assigned = nullptr;
++    for (int i = 0; i < 300; i++) {
++        x = ggml_scale(ctx, x, 2.0f);
++        if (i == 150) {
++            assigned = x;
++        }
++    }
++    ggml_set_output(x);
++    ggml_cgraph * huge = ggml_new_graph(ctx);
++    ggml_build_forward_expand(huge, x);
++    GGML_ASSERT(huge->n_nodes + huge->n_leafs > 4 * (big->n_nodes + big->n_leafs));
++
++    ggml_backend_sched_reset(sched.get());
++    // the last backend is the default one, assign to the other one
++    ggml_backend_sched_set_tensor_backend(sched.get(), assigned, backends[0]);
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), huge));
++    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
++}
++
+ static void run(const char * name, void (*f)()) {
+     printf("%s ", name);
+     fflush(stdout);
+@@ -1174,6 +1235,154 @@ static void run(const char * name, void (*f)()) {
+     printf("PASSED\n");
+ }
+ 
++//
++// schedulers that share compute buffers
++
++static ggml_tensor * make_scale_graph(ggml_context * ctx, ggml_cgraph * graph, size_t size_bytes) {
++    ggml_tensor * out = ggml_scale(ctx, make_input_with_size(ctx, size_bytes), 2.0f);
++    ggml_set_output(out);
++    ggml_build_forward_expand(graph, out);
++    return out;
++}
++
++static ggml_backend_sched_ptr make_sched(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
++    return ggml_backend_sched_ptr(ggml_backend_sched_new(&backend, &buft, 1, 16, false, false));
++}
++
++static ggml_backend_sched_ptr make_child_sched(ggml_backend_sched_t parent, ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
++    return ggml_backend_sched_ptr(ggml_backend_sched_new_child(parent, &backend, &buft, 1, 16, false, false));
++}
++
++static void test_sched_share_buffers() {
++    dummy_backend backend = dummy_backend_init(SIZE_MAX);
++    ggml_backend_t             backend_ptr = &backend.context->backend;
++    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
++
++    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
++    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
++
++    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
++    ggml_tensor * out_a = make_scale_graph(ctx_a, graph_a, 64);
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
++    const size_t size_a = backend.context->allocated_total();
++    GGML_ASSERT(size_a > 0);
++
++    // a smaller graph is allocated in the same buffer
++    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
++    ggml_tensor * out_b = make_scale_graph(ctx_b, graph_b, 16);
++
++    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_b.get()));
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
++    GGML_ASSERT(backend.context->allocated_total() == size_a);
++    GGML_ASSERT(out_b->buffer == out_a->buffer);
++
++    // both graphs stay allocated
++    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_a.get()));
++    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
++
++    // a larger graph grows the shared buffer: the old one is freed first, and the graph of A is no longer allocated
++    auto [ctx_c, graph_c, ctx_c_ptr] = make_context();
++    ggml_tensor * out_c = make_scale_graph(ctx_c, graph_c, 256);
++
++    ggml_backend_sched_reset(sched_b.get());
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_c));
++    const size_t size_c = backend.context->allocated_total();
++    GGML_ASSERT(size_c > size_a);
++    GGML_ASSERT(backend.context->buffers.size() == 1);
++    GGML_ASSERT(backend.context->peak == size_c);
++    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a.get()));
++    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
++
++    // A builds its graph again (the old tensors point to the freed buffer) and allocates it in the grown buffer, B keeps its graph
++    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
++    ggml_tensor * out_a2 = make_scale_graph(ctx_a2, graph_a2, 64);
++
++    ggml_backend_sched_reset(sched_a.get());
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
++    GGML_ASSERT(backend.context->allocated_total() == size_c);
++    GGML_ASSERT(out_a2->buffer == out_c->buffer);
++    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
++
++    // the buffer is freed with the last scheduler that uses it, the parent can go first
++    sched_a.reset();
++    GGML_ASSERT(backend.context->allocated_total() == size_c);
++    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
++    sched_b.reset();
++    GGML_ASSERT(backend.context->allocated_total() == 0);
++}
++
++static void dummy_backend_buffer_reset(ggml_backend_buffer_t /*buffer*/) {}
++
++// when a reset of the buffer frees tensor state (e.g. extras), allocating a graph invalidates the graphs of the other schedulers
++static void test_sched_share_buffers_reset() {
++    dummy_backend backend = dummy_backend_init(SIZE_MAX);
++    backend.context->buffer_interface.reset = dummy_backend_buffer_reset;
++    ggml_backend_t             backend_ptr = &backend.context->backend;
++    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
++
++    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
++    make_scale_graph(ctx_a, graph_a, 64);
++    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
++    make_scale_graph(ctx_b, graph_b, 16);
++
++    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
++    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
++
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
++    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a.get()));
++    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
++
++    // the tensors of graph_a are already allocated, so A builds its graph again
++    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
++    make_scale_graph(ctx_a2, graph_a2, 64);
++
++    ggml_backend_sched_reset(sched_a.get());
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
++    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_a.get()));
++    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_b.get()));
++}
++
++static size_t test_alloc_limit = SIZE_MAX;
++
++static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer_limited(ggml_backend_buffer_type_t buft, size_t size) {
++    if (size > test_alloc_limit) {
++        return nullptr;
++    }
++    return dummy_backend_buffer_type_alloc_buffer(buft, size);
++}
++
++// a child that fails to grow the shared buffer leaves it freed, the parent allocates it again
++static void test_sched_share_buffers_grow_fail() {
++    dummy_backend backend = dummy_backend_init(SIZE_MAX);
++    backend.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_limited;
++    ggml_backend_t             backend_ptr = &backend.context->backend;
++    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
++
++    test_alloc_limit = 128;
++
++    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
++    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
++
++    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
++    make_scale_graph(ctx_a, graph_a, 64);
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
++
++    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
++    make_scale_graph(ctx_b, graph_b, 256);
++    GGML_ASSERT(!ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
++    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a.get()));
++
++    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
++    ggml_tensor * out_a2 = make_scale_graph(ctx_a2, graph_a2, 64);
++
++    ggml_backend_sched_reset(sched_a.get());
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
++    GGML_ASSERT(out_a2->buffer != NULL);
++
++    test_alloc_limit = SIZE_MAX;
++}
++
+ int main() {
+     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
+     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
+@@ -1190,6 +1399,10 @@ int main() {
+     run("test_reallocation", test_reallocation);
+     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
++    run("test_sched_grow_graph_size", test_sched_grow_graph_size);
++    run("test_sched_share_buffers", test_sched_share_buffers);
++    run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
++    run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
+     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
+     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0d0d020fe..d3165f818 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -10434,6 +10434,43 @@ struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
+     }
+ };
+ 
++// one mask (ne[3] == 1) shared by every Q sequence, viewed as slice 0 of a tensor whose other slices are +inf,
++// so a sequence that reads its mask past slice 0 skips every key and the result differs
++struct test_flash_attn_ext_mask_shared : public test_flash_attn_ext {
++    using test_flash_attn_ext::test_flash_attn_ext;
++
++    std::string vars() override {
++        return test_flash_attn_ext::vars() + ",mask_shared";
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * ref = test_flash_attn_ext::build_graph(ctx);
++        ggml_set_name(ref, "ref");
++
++        ggml_tensor * mb = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
++        ggml_set_name(mb, "mb");
++
++        ggml_tensor * m = ggml_view_4d(ctx, mb, kv, nb, 1, 1, mb->nb[1], mb->nb[2], mb->nb[3], 0);
++
++        ggml_tensor * out = ggml_flash_attn_ext(ctx, ref->src[0], ref->src[1], ref->src[2], m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
++        ggml_prec_set_acc(out, prec);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        test_flash_attn_ext::initialize_tensors(ctx);
++
++        ggml_tensor * mb = ggml_get_tensor(ctx, "mb");
++        std::vector<ggml_fp16_t> data(ggml_nelements(mb), ggml_fp32_to_fp16(INFINITY));
++        for (int64_t i = 0; i < mb->ne[0]*mb->ne[1]; ++i) {
++            data[i] = ggml_fp32_to_fp16(0.0f);
++        }
++        ggml_backend_tensor_set(mb, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
++    }
++};
++
+ // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
+ struct test_flash_attn_ext_kv_rows : public test_case {
+     const int64_t hs;
+@@ -14278,6 +14315,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         exponent <<= 1;
+     }
+ #endif
++    for (int64_t ne0 : {1, 3, 4, 8}) {
++        for (bool mask : {false, true}) {
++            for (bool sinks : {false, true}) {
++                for (float max_bias : {0.0f, 8.0f}) {
++                    if (!mask && max_bias > 0.0f) continue;
++                    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {ne0, 37, 2, 3}, mask, sinks, GGML_TYPE_F16, {1, 1}, 0.1f, max_bias));
++                }
++            }
++        }
++    }
++    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4, 37, 2, 3}, true, true, GGML_TYPE_F16, {2, 3}, 0.1f, 8.0f));
++    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4, 300000, 1, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+     for (bool mask : {false, true}) {
+         for (bool sinks : {false, true}) {
+             for (float max_bias : {0.0f, 8.0f}) {
+@@ -14497,6 +14546,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_concat(GGML_TYPE_Q8_0, {8192, 2, 1, 1}, dim == 0 ? 4096 : 1, dim, 0));
+     }
+ 
++    // contiguous with ne[3] > 65535 (CUDA grid y limit)
++    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 2, 1, 70000}, 2, 2, 0));
++
+     // non-contiguous with ne[2] or ne[3] > 65535 (CUDA grid y/z limit)
+     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 2, 70000, 1}, 4, 0, 1));
+     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 2, 40000, 1}, 30000, 2, 1));
+@@ -14669,6 +14721,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 33, 1, 1, 1 }));
+     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 33, 1024, 1, 1 }));
+     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 33, 256, 1, 1 }));
++    test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 1, 37, 2, 3 }));
++    test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 4, 37, 2, 3 }));
++    test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 8, 37, 2, 3 }));
++    test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 4, 300000, 1, 1 }));
+     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 17, 65537, 1, 1 }));
+     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {64, 64, 320, 1}));
+     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {9, 9, 1280, 1}));
+@@ -15077,6 +15133,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     }
+ 
++    // one mask shared by every Q sequence
++    for (int64_t nb : { 1, 32 }) {
++        test_cases.emplace_back(new test_flash_attn_ext_mask_shared(128, 128, 4, {1, 4}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    }
++
+     // mask broadcast over Q heads and batches
+     for (bool sinks : { false, true }) {
+         for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+@@ -15563,6 +15624,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         }
+     }
+ 
++    // small-ne0 non-contiguous shapes
++    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 4, 1}, 1, 0, 1));
++    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, 61, 0, 16));
++
+     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+         for (int64_t ne0 : { 64, 1024, 4096, 16384 }) {
+             test_cases.emplace_back(new test_concat(type, {ne0, 8, 256, 1}, 256, 2, 0));
+@@ -15576,6 +15641,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         test_cases.emplace_back(new test_concat(type, {2050, 8, 256, 1}, 255, 0, 0));
+     }
+ 
++    for (int64_t ne3 : { 1, 128, 1024 }) {
++        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {32, 18, 2, ne3}, 5, 2, 0));
++    }
++    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {64, 36, 2, 128}, 5, 2, 0));
++    test_cases.emplace_back(new test_concat(GGML_TYPE_Q8_0, {512, 1, 2, 1024}, 5, 2, 0));
++
+     // CONT of a 0<->2 permute at DeepSeek-V4 lightning-indexer shapes:
+     // indexer_kq is [n_kv, n_tokens, n_head=64] and gets ggml_cont(ggml_permute(.., 2,1,0,3)).
+     for (int64_t n_kv : { 1024, 1280, 2048, 2304 }) {
+diff --git a/tests/test-json-schema.cpp b/tests/test-json-schema.cpp
+index 4460badb8..8d4f0df7d 100644
+--- a/tests/test-json-schema.cpp
++++ b/tests/test-json-schema.cpp
+@@ -288,6 +288,14 @@ static void test_any_of(testing & t) {
+         as<common_chat_schema_null>(t, u.children[0].get(), "children[0]");
+     });
+ 
++    t.test("properties win over oneOf and anyOf", [](testing & t) {
++        auto doc_one = parse(R"({"type": "object", "properties": {"entity_id": {"type": "string"}, "document_id": {"type": "string"}}, "additionalProperties": false, "oneOf": [{"required": ["entity_id"]}, {"required": ["document_id"]}]})");
++        t.assert_equal("oneOf properties size", (size_t) 2, root<common_chat_schema_object>(t, doc_one).properties.size());
++
++        auto doc_any = parse(R"({"properties": {"a": {"type": "string"}}, "anyOf": [{"required": ["a"]}]})");
++        t.assert_equal("anyOf properties size", (size_t) 1, root<common_chat_schema_object>(t, doc_any).properties.size());
++    });
++
+     t.test("type array expands with sibling keywords", [](testing & t) {
+         auto doc = parse(R"({"type": ["string", "null", "integer"], "minLength": 2, "minimum": 5})");
+         const auto & u = root<common_chat_schema_any_of>(t, doc);
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index 39996fd80..8f7d39a0a 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -918,6 +918,79 @@ static void test_speech_convert(testing & t) {
+     t.assert_true ("instructions",      !rejected("instructions", "whisper"));
+ }
+ 
++static void test_anthropic_text_content(testing & t) {
++    auto convert = [](const char * role, const json & content) {
++        return server_chat_convert_anthropic_to_oai({
++            {"messages", json::array({{{"role", role}, {"content", content}}})}
++        }).at("messages");
++    };
++    const json cache_control = {{"type", "ephemeral"}, {"ttl", "1h"}};
++
++    t.test("single_text", [&](testing & t) {
++        for (const char * role : {"system", "user", "assistant"}) {
++            for (const char * text : {"# Environment\nKeep this prefix unchanged.", ""}) {
++                json block = {{"type", "text"}, {"text", text}};
++                const json expected = convert(role, text);
++                t.assert_equal("plain block", expected.dump(), convert(role, json::array({block})).dump());
++                block["cache_control"] = cache_control;
++                t.assert_equal("cached block", expected.dump(), convert(role, json::array({block})).dump());
++            }
++        }
++    });
++
++    t.test("system_parameter", [&](testing & t) {
++        json body = {{"system", "Environment"}, {"messages", json::array({{{"role", "user"}, {"content", "Hello"}}})}};
++        const json expected = server_chat_convert_anthropic_to_oai(body);
++        body["system"] = json::array({{{"type", "text"}, {"text", "Environment"}, {"cache_control", cache_control}}});
++        t.assert_equal("system block", expected.dump(), server_chat_convert_anthropic_to_oai(body).dump());
++    });
++
++    t.test("multipart_text", [&](testing & t) {
++        const json expected = json::array({
++            {{"type", "text"}, {"text", "First"}},
++            {{"type", "text"}, {"text", "Second"}}
++        });
++        json content = expected;
++        content[0]["cache_control"] = cache_control;
++        content[1]["cache_control"] = cache_control;
++        const json messages = convert("user", content);
++        t.assert_equal("parts preserved without metadata", expected.dump(), messages.at(0).at("content").dump());
++    });
++
++    t.test("image", [&](testing & t) {
++        const json image = {{"type", "image"}, {"source", {{"type", "url"}, {"url", "https://example.com/image.png"}}}};
++        const json expected_image = {{"type", "image_url"}, {"image_url", {{"url", "https://example.com/image.png"}}}};
++        const json text = {{"type", "text"}, {"text", "Describe this"}};
++        json cached_text = text;
++        cached_text["cache_control"] = cache_control;
++        const json messages = convert("user", json::array({cached_text, image}));
++        t.assert_equal("text and image preserved", json::array({text, expected_image}).dump(), messages.at(0).at("content").dump());
++        const json image_only = convert("user", json::array({image}));
++        t.assert_equal("single image stays an array", json::array({expected_image}).dump(), image_only.at(0).at("content").dump());
++    });
++
++    t.test("thinking_and_tool_use", [&](testing & t) {
++        const json messages = convert("assistant", json::array({
++            {{"type", "thinking"}, {"thinking", "Check the weather"}},
++            {{"type", "text"}, {"text", "Looking it up"}, {"cache_control", cache_control}},
++            {{"type", "tool_use"}, {"id", "call_1"}, {"name", "weather"}, {"input", {{"city", "Chicago"}}}}
++        }));
++        const json expected = json::array({{
++            {"role", "assistant"},
++            {"content", "Looking it up"},
++            {"reasoning_content", "Check the weather"},
++            {"tool_calls", json::array({{
++                {"id", "call_1"}, {"type", "function"},
++                {"function", {{"name", "weather"}, {"arguments", "{\"city\":\"Chicago\"}"}}}
++            }})}
++        }});
++        t.assert_equal("one assistant message", expected.size(), messages.size());
++        for (const char * field : {"role", "content", "reasoning_content", "tool_calls"}) {
++            t.assert_equal(field, expected.at(0).at(field).dump(), messages.at(0).at(field).dump());
++        }
++    });
++}
++
+ static void test_pcm_f32_to_s16(testing & t) {
+     auto sample = [](const std::string & bytes, size_t i) {
+         int16_t v;
+@@ -965,6 +1038,7 @@ int main(int argc, char ** argv) {
+     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
+     t.test("stop_strings",    test_stop_strings);
+     t.test("speech_convert",  test_speech_convert);
++    t.test("anthropic_text_content", test_anthropic_text_content);
+     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+ 
+     return t.summary();
+diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
+index 1724a6702..c189f942a 100644
+--- a/tools/server/server-chat.cpp
++++ b/tools/server/server-chat.cpp
+@@ -455,7 +455,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+                 std::string type = json_value(block, "type", std::string());
+ 
+                 if (type == "text") {
+-                    converted_content.push_back(block);
++                    converted_content.push_back({{"type", "text"}, {"text", json_value(block, "text", std::string())}});
+                 } else if (type == "thinking") {
+                     reasoning_content += json_value(block, "thinking", std::string());
+                 } else if (type == "image") {
+@@ -573,7 +573,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+ 
+             if (!converted_content.empty() || has_tool_calls || !reasoning_content.empty()) {
+                 json new_msg = {{"role", role}};
+-                if (!converted_content.empty()) {
++                if (converted_content.size() == 1 && json_value(converted_content[0], "type", std::string()) == "text") {
++                    new_msg["content"] = converted_content[0].at("text");
++                } else if (!converted_content.empty()) {
+                     new_msg["content"] = converted_content;
+                 } else if (has_tool_calls || !reasoning_content.empty()) {
+                     new_msg["content"] = "";
+@@ -624,7 +626,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+             std::string type = json_value(tc, "type", std::string());
+             if (type == "auto") {
+                 oai_body["tool_choice"] = "auto";
+-            } else if (type == "any" || type == "tool") {
++            } else if (type == "tool") {
++                oai_body["tool_choice"] = {
++                    {"type", "function"},
++                    {"function", {{"name", tc.at("name")}}},
++                };
++            } else if (type == "any") {
+                 oai_body["tool_choice"] = "required";
+             }
+         }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 99b9632da..2e552f78b 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3559,6 +3559,9 @@ private:
+             if (slot.is_processing()) {
+                 send_error(slot, reason, ERROR_TYPE_SERVER);
+                 slot.release();
++
++                // the failed batch may not have reached the memory, so the cached prompt cannot be trusted
++                slot.prompt_clear();
+             }
+         }
+     }
+@@ -5091,7 +5094,7 @@ private:
+                     accepted = server_sample_and_accept_synth(
+                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
++                } else if (slot.spec_is_replay) {
+                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                 } else if (use_rejection) {
+                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);

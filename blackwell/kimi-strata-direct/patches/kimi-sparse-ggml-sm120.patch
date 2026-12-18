@@ -1,0 +1,9 @@
+--- a/ggml/src/ggml-cuda/k31_sparse_ggml.cu
++++ b/ggml/src/ggml-cuda/k31_sparse_ggml.cu
+@@ -15,5 +15,5 @@
+     if(!d || d->op!=GGML_OP_FLASH_ATTN_EXT || d->type!=GGML_TYPE_F32 || !ggml_is_contiguous(d))return false;
+     int cc=ggml_cuda_info().devices[device].cc;
+-    if(cc!=GGML_CUDA_CC_AMPERE_GA10X)return false;
++    if (!(cc == GGML_CUDA_CC_AMPERE_GA10X || cc >= GGML_CUDA_CC_BLACKWELL)) return false;
+     const auto* q=d->src[0];const auto* k=d->src[1];const auto* v=d->src[2];const auto* m=d->src[3];
+     if(!q || !k || !v || !m || d->src[4] || d->src[5] || ggml_flash_attn_ext_has_indexed_bias(d))return false;

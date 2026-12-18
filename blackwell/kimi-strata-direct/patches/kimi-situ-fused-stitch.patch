@@ -1,0 +1,86 @@
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 3438575..96c5847 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1423,8 +1423,17 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
+     return 0;
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "k31_situ_stitch.cuh"
++#endif
++
+ // situ on the halves of a merged gate_up: SCALE -> TANH -> SCALE, SIGMOID, MUL, (up view) SCALE -> TANH -> SCALE, MUL
+ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (k31_situ::selected()) {
++        return k31_situ::try_fuse(cuda_ctx, cgraph, i);
++    }
++#endif
+     static constexpr ggml_op ops[] = {
+         GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_VIEW,
+         GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
+@@ -2521,6 +2530,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+             }
+         }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        if (k31_situ::selected() && cgraph->nodes[i]->op == GGML_OP_SCALE) {
++            k31_situ::Match situ_match{};
++            if (k31_situ::match_topology(situ_match, cgraph, i, "1")) {
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(situ_match.gate), situ_match.dst);
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(situ_match.up),   situ_match.dst);
++                i += situ_match.node_count - 1;
++                continue;
++            }
++        }
++#endif
++
+         ggml_cuda_moe_weighted_reduction_match match;
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+diff --git a/src/models/kimi-k31.cpp b/src/models/kimi-k31.cpp
+index 46923b9..10f0680 100644
+--- a/src/models/kimi-k31.cpp
++++ b/src/models/kimi-k31.cpp
+@@ -274,6 +274,18 @@ std::unique_ptr<llm_graph_context> llama_model_kimi_k31::build_arch_graph(const
+     return std::make_unique<graph>(params);
+ }
+ 
++static bool kimi_k31_situ_fused_enabled() {
++    static const int flag = []() {
++        const char * s = std::getenv("K31_SITU_FUSED");
++        if (!s || (s[0] == '0' && s[1] == '\0')) {
++            return 0;
++        }
++        return (s[0] == '1' && s[1] == '\0') ? 1 : -1;
++    }();
++    GGML_ASSERT(flag >= 0);
++    return flag == 1;
++}
++
+ // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * linear_beta*tanh(up/linear_beta)
+ // linear_beta <= 0 disables the transform on the up branch
+ static ggml_tensor * kimi_k31_situ(ggml_context * ctx0, ggml_tensor * gate, ggml_tensor * up,
+@@ -457,6 +469,10 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
+         if ((uint32_t) il < hparams.n_layer_dense_lead) {
+             ggml_tensor * g = build_lora_mm(layer.ffn_gate, cur);
+             ggml_tensor * u = build_lora_mm(layer.ffn_up,   cur);
++            if (kimi_k31_situ_fused_enabled() && hparams.situ_beta > 0.0f && hparams.situ_linear_beta > 0.0f) {
++                ggml_build_forward_expand(gf, g);
++                ggml_build_forward_expand(gf, u);
++            }
+             cur = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+             cur = build_lora_mm(layer.ffn_down, cur);
+             cb(cur, "ffn_out", il);
+@@ -800,6 +816,10 @@ ggml_tensor * llama_model_kimi_k31::graph::build_latent_moe(
+     if (layer.ffn_gate_shexp) {
+         ggml_tensor * g = build_lora_mm(layer.ffn_gate_shexp, identity);
+         ggml_tensor * u = build_lora_mm(layer.ffn_up_shexp,   identity);
++        if (kimi_k31_situ_fused_enabled() && hparams.situ_beta > 0.0f && hparams.situ_linear_beta > 0.0f) {
++            ggml_build_forward_expand(gf, g);
++            ggml_build_forward_expand(gf, u);
++        }
+         sh_early = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+         sh_early = build_lora_mm(layer.ffn_down_shexp, sh_early);
+         cb(sh_early, "ffn_shexp", il);

@@ -1,0 +1,57 @@
+--- a/k31_strata_backend.cu
++++ b/k31_strata_backend.cu
+@@ -87,4 +87,5 @@
+ // start-up. Host-only C++17 that needs nothing above it but the balancer header:
+ // review/kimi-cold-balance-backend-wire/check.py extracts this block verbatim and tests it.
++#include <charconv>
+ #include <cstring>
+ namespace k31_cold_balance_wire {
+@@ -98,7 +99,19 @@
+ struct Knobs {
+     Mode mode = Mode::Off;
++    double gpu3_scale = 1.0;
+     bool overflow_suppressed = false;   // CPU overflow asked for, refused by the exact-sum rule
+ };
+
++// K31_STRATA_COLD_BW_SCALE_GPU3 only affects the four-rank cold plan.
++inline bool parse_gpu3_scale(const char* raw, Knobs* k) {
++    if (!raw || !*raw) return true;
++    double scale = 0;
++    const char* end = raw + std::strlen(raw);
++    const auto r = std::from_chars(raw, end, scale);
++    if (r.ec != std::errc{} || r.ptr != end || !(scale >= 0.25 && scale <= 1.50)) return false;
++    k->gpu3_scale = scale;
++    return true;
++}
++
+ // Unset or "" or "0" gives 0, "1" gives 1, anything else -1.
+ inline int parse_switch(const char* raw) {
+@@ -144,4 +157,10 @@
+     uint64_t link_Bps[cb::kRanks] = {cb::kDefaultLinkBps, cb::kDefaultLinkBps, cb::kDefaultLinkBps,
+                                      cb::kDefaultLinkBps};
++    // Scale the planner's copy only, including its staging-slot re-placement.
++    // Never modify the measured or persisted calibration.
++    void scale_gpu3(double factor) {
++        const double bps = double(link_Bps[3]) * factor;
++        link_Bps[3] = bps >= double(cb::kMaxBps) ? cb::kMaxBps : bps < 1 ? 1 : uint64_t(bps + 0.5);
++    }
+     uint64_t cpu_Bps = cb::kDefaultCpuBps;
+     uint64_t cpu_base_ns = 0;                        // the inherited CPU share of this layer
+@@ -5048,4 +5067,5 @@
+                     lay.cpu_base_ns += k31_cold_balance::transfer_ns(uint64_t(s) * k31_cold_balance::kStripeB, lay.cpu_Bps);
+                 }
++                if (cold_balance_.gpu3_scale != 1.0) lay.scale_gpu3(cold_balance_.gpu3_scale);
+                 lay.cpu_items = q_cpu;
+                 cold_planned = cbw::plan(cold_balance_, il, items, n_items, lay, &cold_plan);
+@@ -8017,4 +8037,11 @@
+                 std::abort();
+             }
++            if (!k31_cold_balance_wire::parse_gpu3_scale(std::getenv("K31_STRATA_COLD_BW_SCALE_GPU3"), &cold_balance_)) {
++                fprintf(stderr, "[K31-Strata FATAL] K31_STRATA_COLD_BW_SCALE_GPU3 must be in [0.25, 1.50]\n");
++                std::abort();
++            }
++            if (cold_balance_.gpu3_scale != 1.0)
++                fprintf(stderr, "[K31-Strata COLD-BALANCE] gpu3_scale=%.9g mode=%s\n",
++                        cold_balance_.gpu3_scale, k31_cold_balance_wire::mode_name(cold_balance_.mode));
+             if (cold_balance_.mode != k31_cold_balance_wire::Mode::Off)
+                 fprintf(stderr, "[K31-Strata COLD-BALANCE] mode=%s cpu_cap=%d%s\n",

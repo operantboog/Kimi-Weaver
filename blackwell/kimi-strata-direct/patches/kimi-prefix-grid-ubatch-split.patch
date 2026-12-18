@@ -1,0 +1,446 @@
+diff --git a/tools/server/k31-prefix-grid-split.h b/tools/server/k31-prefix-grid-split.h
+new file mode 100644
+index 0000000..56098f7
+--- /dev/null
++++ b/tools/server/k31-prefix-grid-split.h
+@@ -0,0 +1,285 @@
++// Kimi K3.1 prefix grid below -ub for llama-server (K31_KDA_PREFIX_SPLIT_UBATCH), on top of #152.
++//
++// Header-only C++17, standard library and k31-prefix-cache-policy.h (#152) only. The engine patch
++// kimi-strata-direct/patches/kimi-prefix-grid-ubatch-split.patch adds this file to the server as
++// tools/server/k31-prefix-grid-split.h. With K31_KDA_PREFIX_SPLIT_UBATCH unset or "0", configure()
++// below returns k31pc::configure() as it is and no other function here runs, so #152 behaves as before.
++//
++// Why it exists (see review/kimi-prefix-grid-ubatch-split/README.md):
++//   #152 keeps a reused KDA state exact by reusing it only at a grid point G that every prefill from
++//   token 0 also passes as a microbatch boundary. It therefore needs G to be a multiple of -ub, and
++//   -ub 1024 or 2048 forces a grid of 1024 or more: each later turn re-prefills up to G - 1 more tokens.
++//
++// The split rule (label A), for a prompt of N tokens, grid g and microbatch u with g | u:
++//   L = the largest multiple of g strictly below N (#152's last_grid_below), B = L rounded down to u.
++//   Microbatches: whole u-blocks from token 0 up to B, then one microbatch per grid step from B to L,
++//   then the tail from L to N. Checkpoints: at B and at L always, and at earlier multiples of u under
++//   #152's min-step rule. The only cuts that are not multiples of u lie in the last block, [B, L].
++//
++// When a reused state is exact:
++//   A state at c is reused for a new prompt of N' tokens (L', B') only when the microbatches that made it
++//   are the first microbatches of N' from token 0 as well. A multiple of u at or below L' always is (the
++//   path to it is whole u-blocks). A grid point c that is not a multiple of u is exact only when it lies
++//   in the last block of N' too: c / u == L' / u. Otherwise the reuse falls back to the newest multiple
++//   of u, which is never worse than #152 with a grid of u. The live state (no checkpoint restored) ends
++//   with the grid steps and the tail, so it is never reused while the split is on.
++//
++// Labels: (A) proposed policy and host arithmetic, (B) engine arithmetic read from source at llama.cpp
++// b80ec40d with its chain and #152 (single-sequence split_equal with the n_rs_seq + 1 tail rule), not
++// checked against the installed binary, (C) measured: none.
++#pragma once
++
++#include "k31-prefix-cache-policy.h"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace k31pgs {
++
++struct split_config {
++    bool on = false;
++    int32_t ubatch = 0;  // -ub of the target context
++    int32_t grid = 0;    // K31_KDA_PREFIX_GRID, a divisor of ubatch below it
++};
++
++// True when the caller must take the split path of configure(): anything but unset or "0". An empty
++// or malformed value is then refused by configure(), so it never falls back to #152 silently.
++inline bool requested(const char * split) {
++    return split != nullptr && !(split[0] == '0' && split[1] == '\0');
++}
++
++// Validate the switch and everything #152 validates. n_ubatch_draft is -ub of the draft context, or 0
++// without one. With the switch unset or "0" this is exactly k31pc::configure(env, shape, out).
++inline std::string configure(const k31pc::env_values & env, const char * split, const k31pc::server_shape & shape,
++                             int32_t n_ubatch_draft, k31pc::config & out, split_config & out_split) {
++    bool on = false;
++    if (!k31pc::parse_switch(split, on)) {
++        return "K31_KDA_PREFIX_SPLIT_UBATCH must be 0 or 1";
++    }
++    if (!on) {
++        out_split = split_config{};
++        return k31pc::configure(env, shape, out);
++    }
++    bool fix = false;
++    if (!k31pc::parse_switch(env.fix, fix) || !fix) {
++        return "K31_KDA_PREFIX_SPLIT_UBATCH=1 needs K31_KDA_PREFIX_CACHE_FIX=1";
++    }
++    if (env.grid == nullptr) {
++        return "K31_KDA_PREFIX_SPLIT_UBATCH=1 needs K31_KDA_PREFIX_GRID set below -ub";
++    }
++    int64_t grid = 0;
++    if (!k31pc::parse_decimal(env.grid, 1, k31pc::kMaxGrid, grid)) {
++        return "K31_KDA_PREFIX_GRID must be a canonical decimal in [1, 1048576]";
++    }
++    if (shape.n_ubatch <= 0 || shape.n_batch <= 0 || n_ubatch_draft < 0) {
++        return "invalid batch sizes";
++    }
++    if (grid >= shape.n_ubatch) {
++        return "K31_KDA_PREFIX_SPLIT_UBATCH=1 needs K31_KDA_PREFIX_GRID below -ub (a grid of -ub or more needs no split)";
++    }
++    if (shape.n_ubatch % grid != 0) {
++        return "K31_KDA_PREFIX_SPLIT_UBATCH=1 needs K31_KDA_PREFIX_GRID to divide -ub";
++    }
++    if (shape.n_batch % shape.n_ubatch != 0) {
++        return "K31_KDA_PREFIX_SPLIT_UBATCH=1 needs -b to be a multiple of -ub";
++    }
++    if (n_ubatch_draft > 0 && grid % n_ubatch_draft != 0) {
++        return "K31_KDA_PREFIX_SPLIT_UBATCH=1 needs K31_KDA_PREFIX_GRID to be a multiple of the draft's -ub";
++    }
++    // #152 checks everything else against a microbatch of one grid step, which the split makes true in
++    // the last block; its grid rules then hold by the checks above.
++    k31pc::server_shape inner = shape;
++    inner.n_ubatch = static_cast<int32_t>(grid);
++    k31pc::config c;
++    const std::string err = k31pc::configure(env, inner, c);
++    if (!err.empty()) {
++        return err;
++    }
++    if (shape.n_ctx_checkpoints < 3) {
++        return "K31_KDA_PREFIX_SPLIT_UBATCH=1 needs --ctx-checkpoints >= 3 (the -ub anchor, the last grid point and one more)";
++    }
++    out = c;
++    out_split.on = true;
++    out_split.ubatch = shape.n_ubatch;
++    out_split.grid = c.grid;
++    return "";
++}
++
++// The start of the u-block that holds the last grid point below the prompt end (0 if none).
++inline int32_t last_block_start(int32_t n_prompt, int32_t grid, int32_t ubatch) {
++    const int32_t l = k31pc::last_grid_below(n_prompt, grid);
++    return ubatch > 0 ? l - l % ubatch : 0;
++}
++
++// True when a state at n_past was made by the first microbatches of a prompt of n_prompt tokens
++// prefilled from token 0. n_past == 0 needs no state.
++inline bool resume_valid(int32_t n_past, int32_t n_prompt, int32_t grid, int32_t ubatch) {
++    if (n_past == 0) {
++        return true;
++    }
++    if (n_past < 0 || grid <= 0 || ubatch <= 0 || n_past >= n_prompt || n_past % grid != 0) {
++        return false;
++    }
++    const int32_t l = k31pc::last_grid_below(n_prompt, grid);
++    if (n_past > l) {
++        return false;
++    }
++    return n_past % ubatch == 0 || n_past / ubatch == l / ubatch;
++}
++
++// Tokens of the cached prompt the new request may ask for before checkpoints are consulted: #152's
++// common prefix capped at the prefill-computed prefix and at L', rounded down to the grid, and to u
++// when that grid point is outside the last block of the new prompt.
++inline int32_t request_prefix(int32_t lcp, int32_t prefill_prefix, int32_t n_prompt, int32_t grid, int32_t ubatch) {
++    if (grid <= 0 || ubatch <= 0) {
++        return 0;
++    }
++    const int32_t l = k31pc::last_grid_below(n_prompt, grid);
++    int32_t n = lcp < prefill_prefix ? lcp : prefill_prefix;
++    n = n < l ? n : l;
++    if (n <= 0) {
++        return 0;
++    }
++    n -= n % grid;
++    if (n % ubatch != 0 && n / ubatch != l / ubatch) {
++        n -= n % ubatch;
++    }
++    return n;
++}
++
++// Where to look next when the newest checkpoint at or below the request is not exact for this prompt:
++// the u-block start below it (0 means nothing is reused).
++inline int32_t retreat(int64_t ckpt_n_tokens, int32_t ubatch) {
++    if (ckpt_n_tokens <= 0 || ubatch <= 0) {
++        return 0;
++    }
++    const int64_t r = ckpt_n_tokens % ubatch == 0 ? ckpt_n_tokens - ubatch : ckpt_n_tokens - ckpt_n_tokens % ubatch;
++    return static_cast<int32_t>(r);
++}
++
++// Break the prompt batch after the token that brings the slot to n_tokens: at the last block start
++// and at every grid point of the last block. Batches below the last block fill to -b as before.
++inline bool break_batch_at(int32_t n_tokens, int32_t n_prompt, int32_t grid, int32_t ubatch) {
++    const int32_t l = k31pc::last_grid_below(n_prompt, grid);
++    if (l <= 0 || n_tokens <= 0 || n_tokens > l || n_tokens % grid != 0) {
++        return false;
++    }
++    return n_tokens >= l - l % ubatch;
++}
++
++// Checkpoint before decoding the batch that starts at n_start: always at B and L, at other multiples
++// of u under #152's min-step rule, never at the other grid points of the last block.
++inline bool want_checkpoint(int32_t n_start, int32_t n_prompt, int32_t grid, int32_t ubatch, bool has_last,
++                            int64_t last_n_tokens, int32_t min_step) {
++    if (grid <= 0 || ubatch <= 0 || n_start <= 0 || n_start >= n_prompt || n_start % grid != 0) {
++        return false;
++    }
++    const int32_t l = k31pc::last_grid_below(n_prompt, grid);
++    if (n_start > l) {
++        return false;
++    }
++    if (n_start == l || n_start == l - l % ubatch) {
++        return true;
++    }
++    if (n_start % ubatch != 0) {
++        return false;
++    }
++    return !has_last || n_start >= last_n_tokens + min_step;
++}
++
++// Which checkpoints to drop before a new one at new_n_tokens (new_bytes) is saved, as positions in the
++// list (oldest first, ascending). Returns false when the new checkpoint alone exceeds the budget (it is
++// then not taken). It drops until the bytes fit the budget and at most max_keep remain, so the server's
++// own count rules (--ctx-checkpoints) then find nothing to erase. Drop order, each class oldest first:
++//   1. one at the same n_tokens (the server replaces it anyway);
++//   2. grid points off -ub outside the new checkpoint's block (exact only for prompts ending in that block);
++//   3. grid points off -ub in its block;
++//   4. multiples of -ub closer than min_step to the previous one kept, scanned by position (as llama.cpp
++//      thins its own list), so the kept ones stay spread over the prompt for edits far back;
++//   5. any multiple of -ub.
++// The multiple of -ub with the largest n_tokens goes last: it is where the next block falls back to.
++inline bool evict_before_save(const std::vector<int64_t> & n_tokens_oldest_first, const std::vector<int64_t> & sizes_oldest_first,
++                              int64_t new_n_tokens, int64_t new_bytes, int64_t budget, int32_t max_keep, int32_t ubatch,
++                              int32_t min_step, std::vector<size_t> & drop) {
++    drop.clear();
++    if (new_bytes > budget || ubatch <= 0 || n_tokens_oldest_first.size() != sizes_oldest_first.size()) {
++        return false;
++    }
++    const size_t n = n_tokens_oldest_first.size();
++    std::vector<bool> gone(n, false);
++    int64_t total = 0;
++    for (int64_t s : sizes_oldest_first) {
++        total += s;
++    }
++    size_t kept = n;
++    const auto fits = [&]() {
++        return total + new_bytes <= budget && kept <= static_cast<size_t>(max_keep > 0 ? max_keep : 0);
++    };
++    const auto take = [&](size_t i) {
++        gone[i] = true;
++        total -= sizes_oldest_first[i];
++        --kept;
++    };
++    size_t anchor = n;
++    for (size_t i = 0; i < n; ++i) {
++        const int64_t t = n_tokens_oldest_first[i];
++        if (t % ubatch == 0 && t != new_n_tokens && (anchor == n || t >= n_tokens_oldest_first[anchor])) {
++            anchor = i;
++        }
++    }
++    const int64_t new_block = new_n_tokens / ubatch;
++    for (int pass = 1; pass <= 3 && !fits(); ++pass) {
++        for (size_t i = 0; i < n && !fits(); ++i) {
++            const int64_t t = n_tokens_oldest_first[i];
++            const bool aligned = t % ubatch == 0;
++            const bool match = pass == 1 ? t == new_n_tokens : pass == 2 ? !aligned && t / ubatch != new_block : !aligned;
++            if (!gone[i] && match) {
++                take(i);
++            }
++        }
++    }
++    while (!fits()) {
++        // pass 4: the first multiple of -ub, by position, that sits closer than min_step to the one kept before it
++        size_t pick = n;
++        int64_t last = -1;
++        for (int64_t lo = -1;;) {
++            size_t next = n;
++            for (size_t i = 0; i < n; ++i) {
++                const int64_t t = n_tokens_oldest_first[i];
++                if (!gone[i] && t > lo && (next == n || t < n_tokens_oldest_first[next])) {
++                    next = i;
++                }
++            }
++            if (next == n) {
++                break;
++            }
++            lo = n_tokens_oldest_first[next];
++            if (next != anchor && last >= 0 && lo <= last + min_step) {
++                pick = next;
++                break;
++            }
++            last = lo;
++        }
++        if (pick == n) {
++            break;
++        }
++        take(pick);
++    }
++    for (size_t i = 0; i < n && !fits(); ++i) {
++        if (!gone[i] && i != anchor) {
++            take(i);  // pass 5
++        }
++    }
++    if (!fits() && anchor < n && !gone[anchor]) {
++        take(anchor);
++    }
++    for (size_t i = 0; i < n; ++i) {
++        if (gone[i]) {
++            drop.push_back(i);
++        }
++    }
++    return true;
++}
++
++}  // namespace k31pgs
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 6442bdf..b9fed3a 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -180,6 +180,11 @@ static const char * k31_anchor_fingerprint() {
+ // K31_KDA_PREFIX_CACHE_FIX / K31_KDA_PREFIX_CACHE_DIAG, validated once by load_model(); default off
+ static k31pc::config g_k31pc;
+ 
++// K31_KDA_PREFIX_SPLIT_UBATCH: a #152 grid below -ub, validated with g_k31pc; default off. Included here, not
++// with the other headers, so that this patch and the #208 codec wire (which adds an include there) stack.
++#include "k31-prefix-grid-split.h"
++static k31pgs::split_config g_k31split;
++
+ struct server_slot; // forward declaration
+ 
+ struct server_batch {
+@@ -1693,11 +1698,19 @@ private:
+             shape.memory_needs_checkpoints = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+ 
+-            const std::string err = k31pc::configure(env, shape, g_k31pc);
++            // K31_KDA_PREFIX_SPLIT_UBATCH unset or 0: #152's configure() as it is
++            const char * k31_split_env = std::getenv("K31_KDA_PREFIX_SPLIT_UBATCH");
++            const std::string err = k31pgs::requested(k31_split_env) ?
++                k31pgs::configure(env, k31_split_env, shape, ctx_dft ? (int32_t) llama_n_ubatch(ctx_dft) : 0, g_k31pc, g_k31split) :
++                k31pc::configure(env, shape, g_k31pc);
+             if (!err.empty()) {
+                 SRV_ERR("k31-prefix-cache: %s\n", err.c_str());
+                 return false;
+             }
++            if (g_k31split.on) {
++                SRV_INF("k31-prefix-cache: split on, microbatches of %d tokens are cut at every %d-token grid point of the last block\n",
++                        g_k31split.ubatch, g_k31split.grid);
++            }
+             if (g_k31pc.fix) {
+                 std::string meminfo;
+                 if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+@@ -2776,7 +2789,37 @@ private:
+ 
+         // K31_KDA_PREFIX_CACHE_FIX: keep the checkpoint bytes under the budget, evicting the oldest before allocating
+         int k31_evicted = 0;
+-        if (g_k31pc.fix) {
++        if (g_k31split.on) {
++            // K31_KDA_PREFIX_SPLIT_UBATCH: drop grid points of older blocks first, keep the -ub anchors
++            const int64_t new_n_tokens = slot.prompt.n_tokens() - n_tokens_cur;
++            const int64_t new_bytes =
++                (int64_t) llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) +
++                (ctx_dft ? (int64_t) llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0);
++            std::vector<int64_t> n_tokens_list;
++            std::vector<int64_t> sizes;
++            for (const auto & ckpt : slot.prompt.checkpoints) {
++                n_tokens_list.push_back(ckpt->n_tokens);
++                sizes.push_back((int64_t) ckpt->size());
++            }
++            std::vector<size_t> drop;
++            if (!k31pgs::evict_before_save(n_tokens_list, sizes, new_n_tokens, new_bytes, g_k31pc.budget_bytes,
++                                           params_base.n_ctx_checkpoints - 2, g_k31split.ubatch, params_base.checkpoint_min_step, drop)) {
++                SLT_WRN(slot, "k31-prefix-cache: skip n_tokens=%lld bytes=%lld budget=%lld (one checkpoint exceeds the budget)\n",
++                        (long long) new_n_tokens, (long long) new_bytes, (long long) g_k31pc.budget_bytes);
++                return;
++            }
++            size_t k31_i = 0;
++            size_t k31_d = 0;
++            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ++k31_i) {
++                if (k31_d < drop.size() && drop[k31_d] == k31_i) {
++                    it = slot.prompt.checkpoints.erase(it);
++                    ++k31_d;
++                } else {
++                    ++it;
++                }
++            }
++            k31_evicted = (int) drop.size();
++        } else if (g_k31pc.fix) {
+             const int64_t new_bytes =
+                 (int64_t) llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) +
+                 (ctx_dft ? (int64_t) llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0);
+@@ -4333,6 +4376,10 @@ private:
+                                         // image or audio chunks do not sit on the grid: no reuse for multimodal prompts
+                                         n_past = 0;
+                                         k31_rec.reason = "multimodal";
++                                    } else if (g_k31split.on) {
++                                        // K31_KDA_PREFIX_SPLIT_UBATCH: a grid point outside the new prompt's last block is cut to -ub
++                                        n_past = k31pgs::request_prefix(n_past, slot.prompt.k31_prompt_prefix, slot.task->n_tokens(),
++                                                                        g_k31split.grid, g_k31split.ubatch);
+                                     } else if (g_k31pc.fix) {
+                                         // reuse only prefill-computed tokens, cut on the grid
+                                         n_past = k31pc::request_prefix(n_past, slot.prompt.k31_prompt_prefix, g_k31pc.grid);
+@@ -4485,6 +4532,21 @@ private:
+ 
+                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+ 
++                                // K31_KDA_PREFIX_SPLIT_UBATCH: the live state ends with grid steps and the tail, look for a checkpoint instead
++                                if (g_k31split.on && !reuse.ckpt && reuse.n_past > 1) {
++                                    k31_rec.reason = "split-live-state";
++                                    reuse = slot.prompt.get_reuse(reuse.n_past - 1, has_new_tokens, n_swa_reuse, pos_min);
++                                }
++                                // K31_KDA_PREFIX_SPLIT_UBATCH: skip checkpoints whose microbatches do not start this prompt
++                                while (g_k31split.on && reuse.ckpt &&
++                                       !k31pgs::resume_valid((int32_t) reuse.ckpt->n_tokens, slot.task->n_tokens(), g_k31split.grid, g_k31split.ubatch)) {
++                                    const int32_t k31_back = k31pgs::retreat(reuse.ckpt->n_tokens, g_k31split.ubatch);
++                                    reuse = k31_back > 0 ? slot.prompt.get_reuse(k31_back, has_new_tokens, n_swa_reuse, pos_min) : server_prompt_reuse{};
++                                }
++                                if (g_k31split.on && !reuse.ckpt && reuse.n_past > 0) {
++                                    reuse = {};
++                                }
++
+                                 if (reuse.ckpt) {
+                                     const auto & cur = *reuse.ckpt;
+ 
+@@ -4564,6 +4626,14 @@ private:
+                             n_past = 0;
+                             slot.prompt.checkpoints.clear();
+                         }
++                        // K31_KDA_PREFIX_SPLIT_UBATCH: a reused prefix must also start this prompt's own microbatches
++                        if (g_k31split.on && !k31pgs::resume_valid(n_past, slot.task->n_tokens(), g_k31split.grid, g_k31split.ubatch)) {
++                            SLT_WRN(slot, "k31-prefix-cache: n_past = %d is not a split boundary of this prompt, re-prefilling from token 0\n", n_past);
++                            k31_rec.reason = "misaligned";
++                            k31_rec.result = "miss";
++                            n_past = 0;
++                            slot.prompt.checkpoints.clear();
++                        }
+                         if (g_k31pc.fix) {
+                             slot.prompt.k31_prompt_prefix = std::min(slot.prompt.k31_prompt_prefix, n_past);
+                         }
+@@ -4768,6 +4838,14 @@ private:
+                         }
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        // K31_KDA_PREFIX_SPLIT_UBATCH: also break at every grid point of the last block
++                        if (g_k31split.on) {
++                            if (k31pgs::break_batch_at(slot.prompt.n_tokens(), slot.task->n_tokens(), g_k31split.grid, g_k31split.ubatch)) {
++                                break;
++                            }
++                            continue;
++                        }
++
+                         // K31_KDA_PREFIX_CACHE_FIX: batches break only on the grid, so the tail starts at the last grid point
+                         if (g_k31pc.fix) {
+                             if (k31pc::break_batch_at(slot.prompt.n_tokens(), slot.task->n_tokens(), g_k31pc.grid)) {
+@@ -4856,7 +4934,14 @@ private:
+                     // do not checkpoint after mtmd chunks
+                     do_checkpoint = do_checkpoint && !has_mtmd;
+ 
+-                    if (g_k31pc.fix) {
++                    if (g_k31split.on) {
++                        // K31_KDA_PREFIX_SPLIT_UBATCH: checkpoints at the last block start and the last grid point, else on -ub
++                        do_checkpoint = do_checkpoint && k31pgs::want_checkpoint(
++                                n_tokens_start, slot.task->n_tokens(), g_k31split.grid, g_k31split.ubatch,
++                                !slot.prompt.checkpoints.empty(),
++                                slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens,
++                                params_base.checkpoint_min_step);
++                    } else if (g_k31pc.fix) {
+                         // K31_KDA_PREFIX_CACHE_FIX: checkpoints only on the grid, always at the last grid point below the prompt end
+                         do_checkpoint = do_checkpoint && k31pc::want_checkpoint(
+                                 n_tokens_start, slot.task->n_tokens(), g_k31pc.grid,
