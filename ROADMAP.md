@@ -1,31 +1,26 @@
 # Weaver Prefill (Prompt-Reading) Speed Roadmap
 
-On the blended **168 GB Blackwell + Ampere** rig (`stage-k14`), Weaver already writes at **~24–31 tokens/sec** (with a **90–91%** cache hit rate) and reads new prompts at **~153 tokens/sec** (`182–195 tokens/sec` raw per 2,048-token chunk, `107 tokens/sec` on cached follow-ups).
+On the blended **168 GB Blackwell + Ampere** rig, **`Weaver v0.15-blackwell`** now reads prompts at **`192.1 tok/s` cold** (**`213.8 tok/s` raw** per 4,096-token chunk) and **`176.8 tok/s` on cached follow-ups** — **2.0–2.2× faster** than `Weaver v0.11-ampere` (`95.7 / 80.7 tok/s`) and **+26% cold / +65% cached** over `Weaver v0.14-blackwell` (`152.7 / 107.3 tok/s`) — while writing at **`25.1–28.1 tok/s`** (**`31.8 tok/s`** reasoning).
 
-This page explains **why reading is slower than writing** in plain English, and ranks the **5 best ways to make reading much faster** next.
+This page explains **why reading is slower than writing** in plain English, tracks what just shipped in **`v0.15-blackwell`**, and lists the remaining ideas for future work.
 
 ---
 
 ## The Plain-English Bottleneck
 
-Imagine your 4 GPUs as **4 chefs** in a kitchen, and Kimi's 616 experts as **616 giant cookbooks**. About **127** favorite cookbooks sit right on the kitchen counter (VRAM); the other **~489** (`~360–392 GB`) sit in the pantry down the hall (RAM).
+Imagine your 4 GPUs as **4 chefs** in a kitchen, and the 616 experts in `Kimi-K3.1-Pro-616E-IQ2_XXS-M12S` as **616 giant cookbooks**. About **108–127** favorite cookbooks sit right on the kitchen counter (VRAM); the remaining **~490–508** (`~392–406 GiB`) sit in the pantry down the hall (pinned RAM).
 
-- **Writing is fast (`~29–31 tok/s`)** because the chefs only cook **1–4 words at a time** — 91% of the cookbooks they need are already on the counter.
-- **Reading is slower (`~153 tok/s`)** because we hand the chefs **2,048 words at once** (`-ub 2048`). Across 2,048 words, *almost every single one of the 616 cookbooks* is needed by at least one word. So for **every 2,048-word chunk**, runners have to haul the entire pantry down the hallway (PCIe 4.0) to the kitchen — and then haul it **all over again** for the next 2,048 words.
-
-**Measured baseline (`stage-k14`, `-ub 2048`):**
-- Hauling `~360 GB` across four PCIe 4.0 ×16 links (`~102 GB/s` total) takes **`~3.6 s`** → theoretical hallway ceiling of **`~570 tok/s`** at `-ub 2048`.
-- Actual `stage-k14` timing per 2,048-token chunk: **`10.5–11.25 s`** (`182–195 tok/s` raw) **plus `2.3–2.6 s`** synchronously saving a `526 MB` prefix-cache checkpoint after each chunk (lowering effective cold reading to `152.7 tok/s`).
-- We are currently using only **~27–34%** of the PCIe hallway's ceiling — leaving massive headroom even without new hardware.
+- **Writing is fast (`~25–32 tok/s`)** because the chefs only cook **1–6 words at a time** — ~90% of the cookbooks they need are already on the counter.
+- **Reading is slower (`~192–214 tok/s`)** because we hand the chefs thousands of words at once. Across a large chunk, *almost every single one of the 616 cookbooks* gets requested by at least one word, so runners have to haul the entire pantry down the PCIe 4.0 hallway (~102 GB/s total) once per chunk.
 
 ---
 
-## Ranked Improvement Ideas
+## Improvement Tracker
 
-| Priority | Idea | Plain-English Summary | Potential Gain | Risk / Quality Impact | Status |
-| :---: | :--- | :--- | :---: | :---: | :---: |
-| **1** | **Larger reading chunks (`-ub 4096` / `8192`)** | Haul the pantry **once per 4,096 words** instead of once per 2,048 — literally cuts hallway trips in half (doubling the PCIe ceiling from `~570` to `~1,140 tok/s`). The backend already supports up to `8192` via `K31_STRATA_MAX_PREFILL`; only the old 96 GB launcher guard blocks `ub4096`. | **High (~1.4–2.0×)** | **None** (exact same math; just needs slightly more VRAM scratchpad on `CUDA0–2`) | Planned next |
-| **2** | **Better DMA/compute overlap + async checkpoints** | Keep runners carrying cookbook #2 while chefs compute cookbook #1 inside `phase=grouped` (`k31_strata_backend.cu:6011`), eliminating the ~7 s of stalls/sync per 2,048-token chunk. Also make the **`2.4 s` prefix-cache checkpoint save** asynchronous or spaced wider (e.g., every 4,096–8,192 tokens) instead of pausing every chunk. | **High (~1.5–2.5×)** | **None** (100% lossless) | Planned next |
-| **3** | **Finer follow-up bookmarks (tail-chunk handling)** | Currently Weaver saves bookmarks on a 2,048-token grid. A 2,423-token follow-up leaves a **375-token leftover** that still triggers a full `~9 s` pantry haul. Using finer bookmarks (`K31_KDA_PREFIX_SPLIT_UBATCH=1`) or running tiny leftover tails on the CPU cuts multi-turn follow-up latency dramatically. | **Medium (2–3× faster short follow-ups)** | **None** | Backlog |
-| **4** | **Tune Matryoshka prefill width** | Each expert has 12 "pages" (stripes) of detail. `stage-k14` already runs `K31_STRATA_PREFILL_MATRY=1` (`full_width=0`); systematically tuning the stripe width for lower-priority routed experts during prefill can cut cold bytes further. | **Medium (~1.2–1.5×)** | **Low–Medium** (must verify long-context needle retrieval quality) | Backlog |
-| **5** | **Native Blackwell `FP4` prefill / additional VRAM** | Use Blackwell's native 4-bit math for prefill compute, or add a second 96 GB GPU to shrink the cold pantry in RAM permanently. | **High (long-term)** | **Hardware / major lift** | Future |
+| Priority | Idea | Plain-English Summary | Measured / Expected Impact | Risk / Quality Impact | Status |
+| :---: | :--- | :--- | :---: | :---: | :--- |
+| **1** | **Larger reading chunks (`-ub 4096`) + wider checkpoint spacing** | Haul the pantry **once per 4,096 words** instead of once per 2,048, cutting hallway trips in half (`env-blackwell-pro6000-k14-ub4096.sh`, `K31_PREFIX_CKPT_MIN_STEP=8192`). | **Measured:** `152.7 → 192.1 tok/s` cold (**+26%**), `107.3 → 176.8 tok/s` cached (**+65%**), `213.8 tok/s` raw 4K chunk | **None** (`1,086–1,126 MiB` free on all 4 GPUs) | **Shipped in `v0.15-blackwell`** |
+| **2** | **DMA/compute overlap + chunked peer AR + fast raw checkpoints** | Overlap CE H2D copies with compute (`K31_STRATA_PREFILL_OVERLAP=1`), chunk 4-GPU peer reductions (`K31_STRATA_PREFILL_CHUNKED_AR=1`), and disable single-threaded KDA checkpoint compression (`K31_KDA_STATE_CODEC=0`). | **Measured:** checkpoint save dropped **`2.42 s → 0.25 s` (~10× faster!)**; combined with Idea 1 pushed cached follow-ups to **`176.8 tok/s`** | **None** (100% lossless) | **Shipped in `v0.15-blackwell`** |
+| **3** | **Finer follow-up bookmarks (tail-chunk handling)** | Avoid triggering a full pantry haul for tiny leftover tails after a cached prefix (`K31_KDA_PREFIX_SPLIT_UBATCH=1` or CPU tail handling). | **Medium** (faster short multi-turn follow-ups) | **None** | Backlog |
+| **4** | **Tune Matryoshka prefill width** | `v0.14`/`v0.15` already run `K31_STRATA_PREFILL_MATRY=1` (`full_width=0`); systematically tuning stripe width for lower-priority routed experts can cut cold bytes further. | **Medium (~1.2–1.5×)** | **Low–Medium** (requires long-context needle verification) | Backlog |
+| **5** | **Native Blackwell `MXFP8`/`FP4` prefill or `-ub 8192`** | Standalone `SM120a` `MXFP8` microbenchmark (`bench_sm120_mxfp8_prefill.cu`) is staged in `blackwell/` for future Blackwell-only prefill kernels; `-ub 8192` is also wired as opt-in for larger-VRAM rigs. | **High (long-term)** | **Hardware / major lift** | Staged probe / Future |

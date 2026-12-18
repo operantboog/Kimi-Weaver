@@ -1,0 +1,212 @@
+--- a/k31_strata_backend.cu
++++ b/k31_strata_backend.cu
+@@ -2543,6 +2543,7 @@
+     cudaEvent_t  ev_done         = nullptr;
+     cudaEvent_t  ev_in_ready     = nullptr;
+     cudaEvent_t  ev_out_consumed = nullptr;
++    cudaEvent_t  ev_hot_meta[2]  = {nullptr, nullptr};
+     cudaEvent_t  ev_pref_dma[2]  = {nullptr, nullptr};
+     cudaEvent_t  ev_pref_cmp[2]  = {nullptr, nullptr};
+     cudaEvent_t  ev_adaptive_pf  = nullptr;   // K31_STRATA_ADAPTIVE_PREFETCH=1 only: the last L -> L+1 copy
+@@ -6405,18 +6406,24 @@
+             size_t hot_cur[8]     = {0};
+             int    hot_tok_off[8] = {0};
+             bool   had_hot[8]     = {false};
+-            int    hot_wave_iter  = 0;
+-            while (true) {
+-                bool any_hot = false;
++            int    hot_waves[8]   = {};
++            // Advance each ready rank once. Reuse host metadata after its copies,
++            // independently of compute. Device metadata stays ordered on hot_stream.
++            auto submit_hot_wave = [&]() {
+                 for (int g = 0; g < n_gpus_; ++g) {
+                     if (hot_cur[g] >= gpu_hot_exps[g].size()) continue;
+                     auto& ctx = gpus_[g];
+-                    if (hot_wave_iter > 0) {
+-                        // Only if a single GPU exceeded 256 hot tiles (>2048 hot hits), wait before reusing h_pref_pinned
++                    const int bank = prefill_overlap_ ? (hot_waves[g] & 1) : 0;
++                    if (prefill_overlap_ && hot_waves[g] >= 2) {
++                        K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
++                        const cudaError_t q = cudaEventQuery(ctx.ev_hot_meta[bank]);
++                        if (q == cudaErrorNotReady) continue;
++                        K31_CUDA_CHECK(q);
++                    } else if (!prefill_overlap_ && hot_waves[g] > 0) {
+                         K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
+                         K31_CUDA_CHECK(cudaStreamSynchronize(ctx.hot_stream));
+                     }
+-                    PrefillWavePinned* hp = ctx.h_pref_pinned;
++                    PrefillWavePinned* hp = ctx.h_pref_pinned + bank;
+                     int hot_tile_exp[K31_MAX_BATCH_EXP];
+                     int nt = 0;
+
+@@ -6454,7 +6461,7 @@
+                         }
+                     }
+                     if (nt == 0) continue;
+-                    any_hot = true;
++                    ++hot_waves[g];
+                     had_hot[g] = true;
+                     K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
+                     K31_CUDA_CHECK(cudaMemcpyAsync(ctx.d_slots,   hp->slots, (size_t)nt * sizeof(int), cudaMemcpyHostToDevice, ctx.hot_stream));
+@@ -6463,6 +6470,10 @@
+
+                     if (lstate.matryoshka_12s) {
+                         K31_CUDA_CHECK(cudaMemcpyAsync(ctx.d_hot_pref_stripes, hp->stripes, (size_t)nt * sizeof(int), cudaMemcpyHostToDevice, ctx.hot_stream));
++                    }
++                    if (prefill_overlap_) K31_CUDA_CHECK(cudaEventRecord(ctx.ev_hot_meta[bank], ctx.hot_stream));
++
++                    if (lstate.matryoshka_12s) {
+                         strata_fused_gate_up_situ_imma_kernel<4, false, true><<<dim3(K31_INTER / 16, nt), 128, 0, ctx.hot_stream>>>(
+                             ctx.d_arena, K31_EXP_BYTES, ctx.d_slots, ctx.d_tok_map, ctx.d_weights,
+                             nt, K31_INTER, K31_DIM, ctx.d_xq, ctx.d_xd,
+@@ -6492,20 +6503,18 @@
+                         }
+                     }
+                 }
+-                if (!any_hot) break;
+-                hot_wave_iter++;
+-                bool more_hot = false;
++                for (int g = 0; g < n_gpus_; ++g)
++                    if (hot_cur[g] < gpu_hot_exps[g].size()) return true;
+                 for (int g = 0; g < n_gpus_; ++g) {
+-                    if (hot_cur[g] < gpu_hot_exps[g].size()) { more_hot = true; break; }
+-                }
+-                if (!more_hot) break;
+-            }
+-            for (int g = 0; g < n_gpus_; ++g) {
+-                if (had_hot[g]) {
+-                    K31_CUDA_CHECK(cudaSetDevice(gpus_[g].dev_id));
+-                    K31_CUDA_CHECK(cudaEventRecord(gpus_[g].ev_hot_done, gpus_[g].hot_stream));
+-                }
+-            }
++                    if (had_hot[g]) {
++                        K31_CUDA_CHECK(cudaSetDevice(gpus_[g].dev_id));
++                        K31_CUDA_CHECK(cudaEventRecord(gpus_[g].ev_hot_done, gpus_[g].hot_stream));
++                    }
++                }
++                return false;
++            };
++            bool more_hot = submit_hot_wave();
++            while (!prefill_overlap_ && more_hot) more_hot = submit_hot_wave();
+
+             // 3B. Stream Cold Experts via 2-Bank (16+16 Slot) Ping-Pong dma_stream / cold_stream Overlap!
+             constexpr int kBankStg   = K31_STAGING_SLOTS / 2; // 16 experts per bank
+@@ -6513,13 +6522,13 @@
+             size_t cold_cur[8]     = {0};
+             int    cold_tok_off[8] = {0};
+             int    cold_waves[8]   = {0};
+-            int    wave_idx        = 0;
+             k31_prefill::ColdSlots cold_slots[8];
+
++            // Start CE uploads alongside the first hot wave. A busy host bank
++            // defers only its rank. A deferred wave must not advance either cursor.
+             while (true) {
+-                const int bank      = wave_idx & 1;
+-                const int tile_base = bank * kBankTiles;
+                 bool any_cold = false;
++                bool deferred = false;
+                 thread_local std::vector<CopyJob> cjobs;
+                 cjobs.clear();
+
+@@ -6536,15 +6545,21 @@
+                 for (int g = 0; g < n_gpus_; ++g) {
+                     if (cold_cur[g] >= gpu_cold_exps[g].size()) continue;
+                     auto& ctx = gpus_[g];
++                    const int bank = cold_waves[g] & 1;
++                    const int tile_base = bank * kBankTiles;
+                     if (cold_waves[g] >= 2) {
+-                        // Ensure dma_stream finished reading host bank (wave_idx - 2) before overwriting h_pref_cold_pinned[bank]
++                        // Host metadata and bounce slots are free after DMA.
+                         K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
+-                        while (true) {
+-                            cudaError_t q = cudaEventQuery(ctx.ev_pref_dma[bank]);
+-                            if (q == cudaSuccess) break;
+-                            if (q != cudaErrorNotReady) K31_CUDA_CHECK(q);
++                        cudaError_t q = cudaEventQuery(ctx.ev_pref_dma[bank]);
++                        if (prefill_overlap_ && q == cudaErrorNotReady) {
++                            deferred = true;
++                            continue;
++                        }
++                        while (q == cudaErrorNotReady) {
+                             _mm_pause();
++                            q = cudaEventQuery(ctx.ev_pref_dma[bank]);
+                         }
++                        K31_CUDA_CHECK(q);
+                     }
+                     PrefillWavePinned* hp = ctx.h_pref_cold_pinned;
+                     while (cold_cur[g] < gpu_cold_exps[g].size()) {
+@@ -6594,7 +6609,7 @@
+                         }
+                     }
+                 }
+-                if (!any_cold) break;
++                if (!any_cold && !deferred && !more_hot) break;
+
+                 if (!cjobs.empty()) {
+                     // Safe: cpu_cold_exps is strictly empty whenever lstate.any_unpinned is true.
+@@ -6620,13 +6635,17 @@
+                     PrefillWavePinned* hp = ctx.h_pref_cold_pinned;
+                     K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
+
+-                    // Wait until cold_stream finished reading this bank in wave_idx - 2 before overwriting d_raw_stage[bank]
++                    const int bank = cold_waves[g] & 1;
++                    const int tile_base = bank * kBankTiles;
++                    // Wait for device consumers, including cross-bank continuations.
+                     K31_CUDA_CHECK(cudaStreamWaitEvent(ctx.dma_stream, ctx.ev_pref_cmp[bank], 0));
+                     DmaGatherBatch batch{};
+                     for (int ui = 0; ui < wave[g].n_uploads; ++ui) {
+                         const auto& up = wave[g].uploads[ui];
+                         const int read_bank = cold_slots[g].last_read_bank[up.stg];
+-                        if (read_bank >= 0) K31_CUDA_CHECK(cudaStreamWaitEvent(ctx.dma_stream, ctx.ev_pref_cmp[read_bank], 0));
++                        // The bank wait above already covers same-bank reads.
++                        if (read_bank >= 0 && (!prefill_overlap_ || read_bank != bank))
++                            K31_CUDA_CHECK(cudaStreamWaitEvent(ctx.dma_stream, ctx.ev_pref_cmp[read_bank], 0));
+                         uint8_t* raw_dst = ctx.d_raw_stage + (size_t)up.stg * K31_EXP_BYTES;
+                         const uint8_t* p_src = ctx.h_raw_pinned + (size_t)up.stg * K31_EXP_BYTES;
+                         // The previous bank's compute event also protects replayed multi-wave experts.
+@@ -6703,7 +6722,8 @@
+                         if (wave[g].used[stg]) cold_slots[g].last_read_bank[stg] = bank;
+                     cold_waves[g]++;
+                 }
+-                wave_idx++;
++                if (more_hot) more_hot = submit_hot_wave();
++                if (!any_cold) _mm_pause();
+             }
+
+             // Enqueue ALL 4 GPUs' D2H output transfers concurrently before joining SpinPool & GPUs!
+@@ -6975,6 +6995,7 @@
+     bool sm_dma_ = false;
+     bool auto_dma_ = false;
+     bool prefill_dma_ce_ = false;
++    bool prefill_overlap_ = false;
+     int auto_sm_max_stripes_ = 6;
+     bool coalesce_seams_ = false;
+     mutable std::array<bool, 8> ce_seam_rejected_{};
+@@ -7959,6 +7980,14 @@
+             prefill_dma_ce_ = std::strcmp(ce, "1") == 0;
+             if (prefill_dma_ce_) fprintf(stderr, "[K31-Strata v12] Grouped prefill DMA override: ce\n");
+         }
++        if (const char* value = std::getenv("K31_STRATA_PREFILL_OVERLAP")) {
++            if (std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0) {
++                fprintf(stderr, "[K31-Strata FATAL] K31_STRATA_PREFILL_OVERLAP must be 0 or 1\n");
++                std::abort();
++            }
++            prefill_overlap_ = prefill_dma_ce_ && std::strcmp(value, "1") == 0;
++            if (prefill_overlap_) fprintf(stderr, "[K31-Strata v12] Grouped prefill CE overlap enabled\n");
++        }
+         std::memset(cache_gpu_,         -1, sizeof(cache_gpu_));
+         std::memset(cache_slot_,        -1, sizeof(cache_slot_));
+         std::memset(crf_,                0, sizeof(crf_));
+@@ -8389,7 +8418,11 @@
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_raw_pinned, stage_b, cudaHostAllocPortable));
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_meta_pinned, sizeof(DecodeMetaBlob), cudaHostAllocPortable));
+             K31_CUDA_CHECK(cudaMalloc(&ctx.d_meta, sizeof(DecodeMetaBlob)));
+-            K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_pref_pinned, sizeof(PrefillWavePinned), cudaHostAllocPortable));
++            if (prefill_overlap_) {
++                for (auto& event : ctx.ev_hot_meta)
++                    K31_CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
++            }
++            K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_pref_pinned, (prefill_overlap_ ? 2 : 1) * sizeof(PrefillWavePinned), cudaHostAllocPortable));
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_pref_cold_pinned, sizeof(PrefillWavePinned), cudaHostAllocPortable));
+
+             K31_CUDA_CHECK(cudaMalloc(&ctx.d_in_q8, sizeof(OwnerInQ8Blob)));

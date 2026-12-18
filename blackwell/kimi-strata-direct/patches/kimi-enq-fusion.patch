@@ -1,0 +1,27 @@
+--- a/k31_strata_backend.cu
++++ b/k31_strata_backend.cu
+@@ -5461,3 +5461,6 @@
+             enqueue_cold_dma(g, 0, dma_wave_end[g], 0);
+-            K31_CUDA_CHECK(cudaEventRecord(ctx.ev_cold_w0, ctx.dma_stream));
++            // One miss stays on dma_stream. Only the two-wave path waits on w0.
++            if (!prune_decode_events_ || prompt || n_cold >= 2) {
++                K31_CUDA_CHECK(cudaEventRecord(ctx.ev_cold_w0, ctx.dma_stream));
++            }
+             if (dma_wave_end[g] == n_cold && time_transfer) {
+@@ -5504,3 +5507,6 @@
+             K31_CUDA_CHECK(cudaMemcpyAsync(ctx.d_meta, hm, meta_active_bytes, cudaMemcpyHostToDevice, ctx.hot_stream));
+-            K31_CUDA_CHECK(cudaEventRecord(ctx.ev_meta_ready, ctx.hot_stream));
++            // Hot-only ranks consume the metadata on the producing stream.
++            if (!prune_decode_events_ || prompt || n_cold > 0) {
++                K31_CUDA_CHECK(cudaEventRecord(ctx.ev_meta_ready, ctx.hot_stream));
++            }
+
+@@ -7202,2 +7208,3 @@
+     bool wait_trace_ = false;
++    bool prune_decode_events_ = false;
+     bool card_floor_v2_ = false;
+@@ -8129,2 +8136,4 @@
+         if (wait_trace_) fable_stage_trace_ = true;
++        const char* prune = std::getenv("K31_STRATA_PRUNE_DECODE_EVENTS");
++        prune_decode_events_ = prune && std::strcmp(prune, "1") == 0;
+         if (fable_k1_) {

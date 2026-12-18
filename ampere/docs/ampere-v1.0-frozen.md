@@ -1,11 +1,11 @@
-# Weaver — Ampere v1.0 Frozen Baseline (`4x 24 GB SM86`)
+# Weaver v0.11-ampere — Frozen Baseline (`4× 24 GB SM86`)
 
-This document freezes the verified **all-Ampere (`sm_86`-only)** release of **Weaver** for running Kimi K3.1 Pro (`1.93T` MoE) on four 24 GB Ampere GPUs. Future asymmetric Blackwell + Ampere releases (`sm_120a` + `sm_86`) will be published under `blackwell/`.
+This document freezes the verified **all-Ampere (`sm_86`-only)** release **`Weaver v0.11-ampere`** (`stage-k11b`) for running **`Kimi-K3.1-Pro-616E-IQ2_XXS-M12S`** (`616` of `896` routed experts, `1.93T` of `2.8T`, `IQ2_XXS`, Matryoshka-12S) on four 24 GB Ampere GPUs. Blended Blackwell + Ampere releases (`Weaver v0.15-blackwell`) live under [`blackwell/`](../../blackwell/).
 
 - **Frozen code commit:** `903a934f3fedbf966ddf7376ba9734142b487757`
-- **Frozen tag / release:** `ampere-v1.0`
+- **Frozen tag / release:** `weaver-v0.11-ampere` (alias `ampere-v1.0`)
 - **Target hardware:** ASRock Rack ROMED8-2T, AMD EPYC 7543 (32C/64T, NPS1), 503.5 GiB 8-channel DDR4-3200 ECC RAM (`0 B` swap), 2× RTX 3090 Ti (24 GB, `sm_86`) + 2× RTX 3090 (24 GB, `sm_86`) = **96 GB VRAM** across four unshared PCIe Gen4 ×16 links.
-- **Model pack:** Kimi K3.1 Pro 616-expert Matryoshka-12S GGUF (`IQ2_XXS`, `488.41 GiB` across 47 shards) + `DSpark` (`Q8_0`) 5-layer draft + `ngram-mod` speculative decoding + FP16 multimodal projector (`mmproj`).
+- **Model pack:** `Kimi-K3.1-Pro-616E-IQ2_XXS-M12S` (`488.41 GiB` across 47 shards) + `DSpark-Q8_0` (5-layer draft) + `ngram-mod` speculative decoding + `mmproj-F16` vision projector.
 - **Toolchain verified:** Linux `7.0.0`, NVIDIA OpenRM `615.71.09`, CUDA `13.5.37` (`nvcc`), GCC `13.3.0`.
 
 ---

@@ -77,13 +77,24 @@ KMSG_CLEAN = "[Wed Dec 17 10:00:00 2026] nvidia: loading out-of-tree module tain
              "[Wed Dec 17 10:00:01 2026] NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  595.00.00\n"
 
 
+def nv_params(ro="1"):
+    """A /proc/driver/nvidia/params excerpt; ro=None leaves the Relaxed Ordering line out."""
+    lines = ["ResmanDebugLevel: 4294967295", "EnableMSI: 1", "NvLinkDisable: 0", "RegisterPCIDriver: 1"]
+    if ro is not None:
+        lines.append(f"EnablePCIERelaxedOrderingMode: {ro}")
+    lines += ["EnableResizableBar: 1", 'RegistryDwords: ""', 'TemporaryFilePath: "/var"']
+    return "\n".join(lines) + "\n"
+
+
 def fixture(root, cards=CARDS, bar1=(32768, 32768, 32768, 131072), p2p_w=lambda i, j: "OK", aer=None, fatbins=(),
-            driver=("595.00.00",) * 4, ecc_pro="Enabled", kmsg=KMSG_CLEAN):
+            driver=("595.00.00",) * 4, ecc_pro="Enabled", kmsg=KMSG_CLEAN, params=nv_params()):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     (root / "gpus.csv").write_text(gpus_csv(cards, driver, ecc_pro))
     if kmsg is not None:
         (root / "dmesg.txt").write_text(kmsg)
+    if params is not None:
+        (root / "nvidia_params.txt").write_text(params)
     (root / "memory.txt").write_text(memory_txt(bar1, cards))
     (root / "topo.txt").write_text(matrix(lambda i, j: "NODE", "\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID"))
     (root / "p2p_read.txt").write_text(matrix(lambda i, j: "OK"))
@@ -126,7 +137,7 @@ class Preflight(unittest.TestCase):
         self.assertIn("preflight: PASS (0 failed, 1 warnings)", out)     # only: GPU 3 slots exceed a slot plan
         for check in ("PCI bus to rank mapping", "the RTX PRO 5000 holds the GPU 3 role", "BAR1 on C1", "P2P write on every pair",
                       "AER on C1", "power limit on C1", "repository launchers pin PCI_BUS_ID", "VRAM budget at -c 163840",
-                      "fatbin libggml-cuda.so has sm_86 and sm_120"):
+                      "fatbin libggml-cuda.so has sm_86 and sm_120", "PCIe Relaxed Ordering in the nvidia driver"):
             self.assertEqual(status(out, check), "PASS", check)
         self.assertEqual(status(out, "GPU 3 slots fit a hetero slot plan"), "WARN")
         report = json.loads((self.tmp / "r.json").read_text())
@@ -255,6 +266,31 @@ class Preflight(unittest.TestCase):
         rc, out = run_py(fixture(self.tmp / "f", cards=CARDS6, kmsg="# command failed rc=1: dmesg --ctime\nOperation not permitted\n"))
         self.assertEqual((rc, status(out, "kernel log: no NVRM Xid")), (0, "WARN"), out)
 
+    def test_relaxed_ordering_off_only_warns_with_the_fix(self):
+        check = "PCIe Relaxed Ordering in the nvidia driver"
+        fix = 'put "options nvidia NVreg_EnablePCIERelaxedOrderingMode=1" in /etc/modprobe.d/nvidia-relaxed-ordering.conf, then reboot'
+        cases = {
+            "off": (nv_params("0"), "WARN", "EnablePCIERelaxedOrderingMode: 0, want 1"),
+            "missing-key": (nv_params(None), "WARN", "is not in /proc/driver/nvidia/params"),
+            "unreadable": ("# unreadable: [Errno 2] No such file or directory: '/proc/driver/nvidia/params'\n", "WARN",
+                           "was unreadable"),
+            "on": (nv_params("1"), "PASS", "EnablePCIERelaxedOrderingMode: 1"),
+        }
+        for name, (params, st, detail) in cases.items():
+            with self.subTest(case=name):
+                rc, out = run_py(fixture(self.tmp / name, params=params), "--json", str(self.tmp / f"{name}.json"))
+                self.assertEqual((rc, status(out, check)), (0, st), out)     # never a FAIL: the verdict stays PASS
+                self.assertIn("preflight: PASS", out)
+                row = next(r for r in json.loads((self.tmp / f"{name}.json").read_text())["checks"] if r["check"] == check)
+                self.assertIn(detail, row["detail"])
+                (self.assertIn if st == "WARN" else self.assertNotIn)(fix, row["detail"])
+        # A folder captured before this check existed: SKIP, not WARN.
+        rc, out = run_py(fixture(self.tmp / "old", params=None))
+        self.assertEqual((rc, status(out, check)), (0, "SKIP"), out)
+        # Relaxed Ordering off adds exactly one warning to the planned rig.
+        rc, out = run_py(fixture(self.tmp / "off-rig", fatbins=[("sm_86", "sm_120a")], params=nv_params("0")))
+        self.assertIn("preflight: PASS (0 failed, 2 warnings)", out)
+
     def test_capture_with_stand_in_tools_then_check(self):
         """The live path, with nvidia-smi and cuobjdump replaced by scripts that print the fixtures."""
         fx = fixture(self.tmp / "fx")
@@ -279,20 +315,28 @@ class Preflight(unittest.TestCase):
             d.mkdir(parents=True)
             for kind, text in AER.items():
                 (d / f"aer_dev_{kind}").write_text(text.format(n=0))
+        params = self.tmp / "params"
+        params.write_text(nv_params("1"))
         m = load()
         out = self.tmp / "cap"
         old = os.environ["PATH"]
         os.environ["PATH"] = f"{bin_}:{old}"
         try:
-            m.capture(out, [self.tmp / "libx.so"], sysfs_root=str(sysfs))
+            m.capture(out, [self.tmp / "libx.so"], sysfs_root=str(sysfs), nv_params=str(params))
+            m.capture(self.tmp / "cap-noparams", [], sysfs_root=str(sysfs), nv_params=str(self.tmp / "absent"))
         finally:
             os.environ["PATH"] = old
-        for name in ("gpus.csv", "memory.txt", "topo.txt", "p2p_read.txt", "p2p_write.txt", "fatbin-0.txt", "dmesg.txt"):
+        for name in ("gpus.csv", "memory.txt", "topo.txt", "p2p_read.txt", "p2p_write.txt", "fatbin-0.txt", "dmesg.txt",
+                     "nvidia_params.txt"):
             self.assertTrue((out / name).read_text().strip(), name)
         self.assertEqual(len(list((out / "aer").iterdir())), 12)
         rc, text = run_py(out)
         self.assertEqual(rc, 0, text)
         self.assertEqual(status(text, "fatbin libx.so has sm_86 and sm_120"), "PASS", text)
+        self.assertEqual(status(text, "PCIe Relaxed Ordering in the nvidia driver"), "PASS", text)
+        self.assertTrue((self.tmp / "cap-noparams" / "nvidia_params.txt").read_text().startswith("# unreadable"))
+        rc, text = run_py(self.tmp / "cap-noparams")
+        self.assertEqual((rc, status(text, "PCIe Relaxed Ordering in the nvidia driver")), (0, "WARN"), text)
 
 
 class Budget(unittest.TestCase):
@@ -360,6 +404,10 @@ class Budget(unittest.TestCase):
         self.assertEqual(m.sysfs_bdf("00000000:C1:00.0"), "0000:c1:00.0")
         self.assertEqual(m.parse_elf_list("ELF file 1: a.1.sm_86.cubin\nELF file 2: a.2.sm_120a.cubin\n"), ["sm_120a", "sm_86"])
         self.assertEqual(m.bus_of("00000000:46:00.0"), "46")
+        params = m.parse_nv_params(nv_params("0"))
+        self.assertEqual((params["EnablePCIERelaxedOrderingMode"], params["RegistryDwords"], params["TemporaryFilePath"]),
+                         ("0", "", "/var"))
+        self.assertNotIn("EnablePCIERelaxedOrderingMode", m.parse_nv_params(nv_params(None)))
 
 
 if __name__ == "__main__":

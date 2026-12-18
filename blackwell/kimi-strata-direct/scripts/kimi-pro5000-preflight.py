@@ -14,8 +14,9 @@ nvidia-smi and sysfs only: no CUDA context, no allocation, no kernel. Offline mo
 Checks: CUDA_DEVICE_ORDER, the PCI bus to rank mapping (01/46/81/C1 by default), which card holds the GPU 3
 role, one driver, ReBAR BAR1 size (>= 128 GiB on the PRO card), the PRO card's ECC mode against its usable
 memory, nvidia-smi topo -m and the P2P read and write matrices, AER counters, kernel log Xid and gpu_unlock
-lines, power limits, optional fatbin architectures, the repository's device-order audit, and the asymmetric
-VRAM budget at -c 163840. See kimi-pro5000-preflight.md.
+lines, power limits, optional fatbin architectures, the repository's device-order audit, the nvidia driver's
+PCIe Relaxed Ordering parameter (a WARN, never a FAIL), and the asymmetric VRAM budget at -c 163840. See
+kimi-pro5000-preflight.md.
 """
 import argparse
 import importlib.util
@@ -90,9 +91,17 @@ QUERY = ("index,pci.bus_id,name,uuid,compute_cap,memory.total,driver_version,pow
          "pcie.link.width.max")
 FIELDS = QUERY.split(",")
 FILES = {"gpus": "gpus.csv", "memory": "memory.txt", "topo": "topo.txt", "p2p_r": "p2p_read.txt", "p2p_w": "p2p_write.txt",
-         "kmsg": "dmesg.txt"}
+         "kmsg": "dmesg.txt", "nv_params": "nvidia_params.txt"}
 XID = re.compile(r"NVRM: Xid\b")
 UNLOCK = re.compile(r"gpu_unlock", re.IGNORECASE)
+
+# PCIe Relaxed Ordering: the nvidia module sets the attribute on the GPU's own PCIe writes only when
+# NVreg_EnablePCIERelaxedOrderingMode=1. The live value is in the driver's params file. Recommended, not required.
+NV_PARAMS = "/proc/driver/nvidia/params"
+RO_KEY = "EnablePCIERelaxedOrderingMode"
+RO_CONF = "/etc/modprobe.d/nvidia-relaxed-ordering.conf"
+RO_OPTION = "options nvidia NVreg_EnablePCIERelaxedOrderingMode=1"
+RO_FIX = f'fix: put "{RO_OPTION}" in {RO_CONF}, then reboot (rebuild the initramfs first if it loads nvidia)'
 
 
 # ---------------------------------------------------------------- capture (live)
@@ -110,7 +119,7 @@ def sysfs_bdf(bus_id):
     return f"{int(dom, 16) & 0xFFFF:04x}:{rest.lower()}"
 
 
-def capture(out, fatbins, sysfs_root="/sys/bus/pci/devices"):
+def capture(out, fatbins, sysfs_root="/sys/bus/pci/devices", nv_params=NV_PARAMS):
     out.mkdir(parents=True, exist_ok=True)
     cmds = {"gpus": ["nvidia-smi", f"--query-gpu={QUERY}", "--format=csv,noheader,nounits"],
             "memory": ["nvidia-smi", "-q", "-d", "MEMORY"], "topo": ["nvidia-smi", "topo", "-m"],
@@ -127,6 +136,11 @@ def capture(out, fatbins, sysfs_root="/sys/bus/pci/devices"):
             break
         if i == len(tries) - 1:
             (out / FILES["kmsg"]).write_text(f"# command failed rc={rc}: {' '.join(cmd)}\n{text}")
+    # The loaded nvidia module's parameters (a world-readable procfs file; no CUDA context).
+    try:
+        (out / FILES["nv_params"]).write_text(Path(nv_params).read_text())
+    except OSError as e:
+        (out / FILES["nv_params"]).write_text(f"# unreadable: {e}\n")
     aer = out / "aer"
     aer.mkdir(exist_ok=True)
     for row in parse_gpus((out / FILES["gpus"]).read_text())[0]:
@@ -219,6 +233,16 @@ def parse_aer(text):
             vals[parts[0]] = int(parts[1])
     total = next((v for k, v in vals.items() if k.startswith("TOTAL_")), sum(vals.values()))
     return total, vals
+
+
+def parse_nv_params(text):
+    """/proc/driver/nvidia/params -> {name: value}; 'Key: 1' and 'Key: "text"' lines, quotes removed."""
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*([A-Za-z][A-Za-z0-9_]*)\s*:\s*(.*?)\s*$", line)
+        if m:
+            out[m.group(1)] = m.group(2).strip('"')
+    return out
 
 
 def parse_elf_list(text):
@@ -339,6 +363,23 @@ def evaluate(src, args):
         bad = audit.failures(audit.audit(), [""])
         rep.add("repository launchers pin PCI_BUS_ID", "FAIL" if bad else "PASS",
                 ", ".join(r["path"] for r in bad) or "kimi-device-order-audit.py: none missing")
+
+    # 1b. PCIe Relaxed Ordering in the nvidia driver: recommended for P2P collectives and H2D copies. WARN only.
+    ro_check = "PCIe Relaxed Ordering in the nvidia driver"
+    ppath = src / FILES["nv_params"]
+    if not ppath.exists():
+        rep.add(ro_check, "SKIP", f"no {FILES['nv_params']} in the folder (captured before this check existed)")
+    else:
+        ptext = ppath.read_text(errors="replace")
+        value = None if ptext.startswith("# unreadable") else parse_nv_params(ptext).get(RO_KEY)
+        if value == "1":
+            rep.add(ro_check, "PASS", f"{RO_KEY}: 1")
+        elif ptext.startswith("# unreadable"):
+            rep.add(ro_check, "WARN", f"{NV_PARAMS} was unreadable (nvidia module not loaded?); {RO_FIX}")
+        elif value is None:
+            rep.add(ro_check, "WARN", f"{RO_KEY} is not in {NV_PARAMS} (driver too old?); {RO_FIX}")
+        else:
+            rep.add(ro_check, "WARN", f"{RO_KEY}: {value}, want 1; {RO_FIX}")
 
     # 2. Inventory: bus to rank mapping, which card holds the GPU 3 role, one driver.
     gpus, errors = parse_gpus(read("gpus"))

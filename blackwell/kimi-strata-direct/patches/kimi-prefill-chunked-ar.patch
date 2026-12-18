@@ -1,0 +1,170 @@
+--- a/k31_strata_backend.cu
++++ b/k31_strata_backend.cu
+@@ -2621,4 +2621,44 @@
+               K31_DIM == k31_hot_v2::dim && K31_INTER == k31_hot_v2::inter);
+
++namespace k31_prefill_ar {
++inline bool enabled(const char* value) {
++    return value && value[0] == '1' && value[1] == 0;
++}
++
++// Two banks of three peer slices fit in the owner's retired hot gate buffer.
++// Fixed-point cells are twice as wide. Only the final destination includes b0.
++template<class Cell> struct Slice {
++    static constexpr int rows = 256 * sizeof(float) / sizeof(Cell);
++    static constexpr size_t stride = size_t(rows) * K31_DIM;
++    static_assert(6 * stride * sizeof(Cell) <= size_t(K31_MAX_BATCH_EXP) * 8 * K31_INTER * sizeof(float));
++    size_t src, dst;
++    int count, bank;
++    Slice(int b0, int B, int first)
++        : src(size_t(first) * K31_DIM), dst(size_t(b0) * K31_DIM + src),
++          count(std::min(rows, B - first) * K31_DIM), bank((first / rows) & 1) {}
++
++    size_t scratch(int g, int owner) const {
++        return (bank * 3 + g - (g > owner)) * stride; // skip local rank
++    }
++};
++
++template<class Cell>
++__global__ void reduce(const Cell* a, const Cell* b, const Cell* c, const Cell* d,
++                       float* dst, int count, bool cpu, unsigned long long* clamps) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= count) return;
++    const float seed = cpu ? dst[i] : 0.0f;
++    if constexpr (sizeof(Cell) == sizeof(float)) {
++        // Preserve the host's CPU-first, ascending rank order regardless of owner.
++        dst[i] = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(seed, a[i]), b[i]), c[i]), d[i]);
++    } else {
++        const auto term = k31_exact_sum::to_fixed(seed);
++        if (term.clamped) atomicAdd(clamps, 1ULL);
++        const long long sum = a[i] + b[i] + c[i] + d[i] + term.fixed;
++        dst[i] = __ll2float_rn(sum) * k31_exact_sum::kInvScale;
++    }
++}
++} // namespace k31_prefill_ar
++
+ static int hot_variant(const char* v2, const char* v3, const char* v4 = nullptr) {
+     const int a = k31_hot_v2::parse(v2), b = k31_hot_v2::parse(v3), c = k31_hot_v2::parse(v4);
+@@ -5947,4 +5987,73 @@
+     //   - Retained cold prefix slots, independent ping-pong metadata, calibrated byte/tile LPT costs
+     // ------------------------------------------------------------------------
++    // Keep expert grouping intact. A late CSR wave can update any token.
++    template<class Cell>
++    void prefill_chunked_ar(int b0, int B, int owner, cudaStream_t out, float* dst,
++                            int nr, const int* ranks, cudaStream_t const* streams, float* const* dsts,
++                            const bool* hot, const int* cold, float* cpu) {
++        using Slice = k31_prefill_ar::Slice<Cell>;
++        auto& root = gpus_[owner];
++        // Leave peer mappings to the caller. Direct transport requires enabled links.
++        // Protect TP destinations against earlier work on their own streams.
++        for (int r = 1; r < nr; ++r) {
++            auto& peer = gpus_[ranks[r]];
++            K31_CUDA_CHECK(cudaSetDevice(peer.dev_id));
++            K31_CUDA_CHECK(cudaEventRecord(peer.ev_in_ready, streams[r]));
++        }
++        // All cold bank waits have been submitted. Reuse ev_pref_dma as
++        // per-bank arrival (sender) and release (owner) events. Each wait
++        // captures its record before that event is recorded again.
++        for (int first = 0; first < B; first += Slice::rows) {
++            const Slice s(b0, B, first);
++            const Cell* part[4];
++            for (int g = 0; g < 4; ++g) {
++                auto& ctx = gpus_[g];
++                const Cell* src;
++                if constexpr (sizeof(Cell) == sizeof(float)) src = ctx.d_out_hot + s.src;
++                else src = reinterpret_cast<const Cell*>(ctx.d_out_fix + k31_exact_sum::kHeaderCells) + s.src;
++                if (g == owner) {
++                    part[g] = src;
++                    continue;
++                }
++                auto st = cold[g] ? ctx.cold_stream : ctx.hot_stream;
++                K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
++                if (first == 0 && hot[owner])
++                    K31_CUDA_CHECK(cudaStreamWaitEvent(st, root.ev_hot_done, 0));
++                if (first >= 2 * Slice::rows)
++                    K31_CUDA_CHECK(cudaStreamWaitEvent(st, root.ev_pref_dma[s.bank], 0));
++                Cell* buf = reinterpret_cast<Cell*>(root.d_gate_hot) + s.scratch(g, owner);
++                K31_CUDA_CHECK(cudaMemcpyPeerAsync(buf, root.dev_id, src, ctx.dev_id, s.count * sizeof(Cell), st));
++                K31_CUDA_CHECK(cudaEventRecord(ctx.ev_pref_dma[s.bank], st));
++                part[g] = buf;
++            }
++            K31_CUDA_CHECK(cudaSetDevice(root.dev_id));
++            if (first == 0) {
++                if (cpu) (void)pool_.join_async();
++                K31_CUDA_CHECK(cudaStreamWaitEvent(out, root.ev_done, 0));
++                for (int r = 1; r < nr; ++r)
++                    K31_CUDA_CHECK(cudaStreamWaitEvent(out, gpus_[ranks[r]].ev_in_ready, 0));
++            }
++            const size_t bytes = s.count * sizeof(float);
++            if (cpu) K31_CUDA_CHECK(cudaMemcpyAsync(dst + s.dst, cpu + s.src, bytes, cudaMemcpyHostToDevice, out));
++            for (int g = 0; g < 4; ++g) if (g != owner)
++                K31_CUDA_CHECK(cudaStreamWaitEvent(out, gpus_[g].ev_pref_dma[s.bank], 0));
++            k31_prefill_ar::reduce<<<(s.count + 255) / 256, 256, 0, out>>>(
++                part[0], part[1], part[2], part[3], dst + s.dst, s.count, cpu != nullptr, root.d_out_fix);
++            K31_CUDA_CHECK(cudaGetLastError());
++            K31_CUDA_CHECK(cudaEventRecord(root.ev_pref_dma[s.bank], out));
++            for (int r = 1; r < nr; ++r)
++                K31_CUDA_CHECK(cudaMemcpyPeerAsync(dsts[r] + s.dst, gpus_[ranks[r]].dev_id,
++                                                   dst + s.dst, root.dev_id, bytes, out));
++        }
++        // Retire every sender and TP copy before the next chunk reuses scratch.
++        if (root.d_out_fix)
++            K31_CUDA_CHECK(cudaMemcpyAsync(root.h_out_fix, root.d_out_fix, sizeof(long long), cudaMemcpyDeviceToHost, out));
++        K31_CUDA_CHECK(cudaStreamSynchronize(out));
++        if (root.d_out_fix) {
++            for (int g = 0; g < 4; ++g) exact_sum_clamped_ += uint64_t(gpus_[g].h_out_fix[0]);
++            report_exact_clamps();
++        }
++    }
++
+     void forward_prefill_grouped(const k31_strata_layer_args& args,
+                                  const float* routed_in, const float* logits, const float* bias,
+@@ -6707,5 +6816,13 @@
+             }
+
+-            // Enqueue ALL 4 GPUs' D2H output transfers concurrently before joining SpinPool & GPUs!
++            // Unset the switch to restore host reduction. Keep the original path for
++            // partial groups and fixed-point inputs outside the proven term bound.
++            bool ar = cuda_io && n_gpus_ == 4 &&
++                      (exact_total_.empty() || K <= k31_exact_sum::kMaxTermsWithoutOverflow) &&
++                      k31_prefill_ar::enabled(std::getenv("K31_STRATA_PREFILL_CHUNKED_AR"));
++            for (int g = 0; ar && g < 4; ++g)
++                ar = (had_hot[g] || cold_waves[g]) && bool(gpus_[g].d_out_fix) == !exact_total_.empty();
++
++            // Join both writers on each rank before its first transfer.
+             for (int g = 0; g < n_gpus_; ++g) {
+                 if (!had_hot[g] && cold_waves[g] == 0) continue;
+@@ -6716,7 +6833,23 @@
+                 }
+                 cudaStream_t fin_st = (cold_waves[g] > 0) ? ctx.cold_stream : ctx.hot_stream;
+-                fetch_rank_output(ctx, B, fin_st);
++                if (!ar) fetch_rank_output(ctx, B, fin_st);
++                else if (ctx.d_out_fix && g != owner_g)
++                    K31_CUDA_CHECK(cudaMemcpyAsync(ctx.h_out_fix, ctx.d_out_fix, sizeof(long long), cudaMemcpyDeviceToHost, fin_st));
+                 K31_CUDA_CHECK(cudaEventRecord(ctx.ev_done, fin_st));
+             }
++            if (ar) {
++                auto run = exact_total_.empty() ? &K31StrataRuntime::prefill_chunked_ar<float>
++                                                : &K31StrataRuntime::prefill_chunked_ar<long long>;
++                (this->*run)(b0, B, owner_g, owner_stream, dst_out, tp_n_ranks, tp_rank_gs, tp_streams,
++                             tp_dsts, had_hot, cold_waves, cpu_cold_exps.empty() ? nullptr : y_sub);
++                if (trace && trace_output_digest_) {
++                    K31_CUDA_CHECK(cudaMemcpyAsync(y_sub, dst_out + size_t(b0) * K31_DIM,
++                                                   size_t(B) * K31_DIM * sizeof(float), cudaMemcpyDeviceToHost, owner_stream));
++                    K31_CUDA_CHECK(cudaStreamSynchronize(owner_stream));
++                    trace_output(il, b0 / chunk_limit, true, y_sub, B);
++                }
++                K31_CUDA_CHECK(cudaSetDevice(prev_dev));
++                continue;
++            }
+             if (!cpu_cold_exps.empty()) {
+                 (void)pool_.join_async();
+@@ -7085,4 +7218,8 @@
+         exact_sum_clamped_ += k31_exact_sum::add_floats(exact_total_.data(), dst, n);
+         k31_exact_sum::finish(dst, exact_total_.data(), n);
++        report_exact_clamps();
++    }
++
++    void report_exact_clamps() {
+         if (exact_sum_clamped_ != 0 && exact_sum_clamped_ >= 2 * exact_sum_reported_) {
+             exact_sum_reported_ = exact_sum_clamped_;

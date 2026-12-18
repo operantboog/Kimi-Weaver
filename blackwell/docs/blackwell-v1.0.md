@@ -1,8 +1,8 @@
-# Weaver — Blended Blackwell + Ampere v1.0 (`1× RTX PRO 6000 + 3× RTX 3090-class`)
+# Weaver v0.15-blackwell — Blended Blackwell + Ampere (`1× RTX PRO 6000 + 3× RTX 3090-class`)
 
-**Status: live-verified canary (`stage-k14`, `0` spills on `sm_86` and `sm_120a`); full quality sweep currently running.**
+**Status: live-verified canary (`stage-k15`, `109/109` kernels per arch, `0` spills on `sm_86` and `sm_120a`); full quality sweep currently running.**
 
-This release brings **Weaver** from four 24 GB Ampere cards (96 GB total) to a blended **168 GB** rig. One 96 GB Blackwell card (RTX PRO 6000 Max-Q) takes rank 3 (`CUDA3`) and holds most of the layers and hot experts (`7,056` of `11,687` full-width slots). Three 24 GB Ampere cards keep ranks 0 to 2. The four-card Ampere release stays frozen under [`ampere/`](../../ampere/).
+This release brings **Weaver** for **`Kimi-K3.1-Pro-616E-IQ2_XXS-M12S`** (+ `DSpark-Q8_0` + `mmproj-F16`) from four 24 GB Ampere cards (96 GB total) to a blended **168 GB** rig. One 96 GB Blackwell card (RTX PRO 6000 Max-Q) takes rank 3 (`CUDA3`) and holds most of the layers and hot experts (`6,535` of `9,958` full-width slots at `-ub 4096`, or `7,056` of `11,687` at `-ub 2048`). Three 24 GB Ampere cards keep ranks 0 to 2. The frozen four-card Ampere release (`Weaver v0.11-ampere`) lives under [`ampere/`](../../ampere/).
 
 ## Target hardware
 
@@ -21,7 +21,9 @@ tensor split, the reserves and the slot plan give rank 3 the largest share. The 
 
 ## Setup
 
-Run each step once on a new machine. Steps 1 and 2 need root. No step downloads model weights.
+Run each step once on a new machine. Steps 1 and 2 need root. No step downloads model weights. Also apply the
+[recommended driver setting](#recommended-linux-driver-setting-pcie-relaxed-ordering) once. It needs root and a
+reboot.
 
 ### 1. Pin the card order
 
@@ -130,6 +132,36 @@ The modes are `--exact`, `--regular` (the default), `--speed` and `--boost`. A s
 `--check-layout-only` to check the configuration without loading the model. The server listens on port 8084 by
 default and the proxy on 8085.
 
+## Recommended Linux Driver Setting (PCIe Relaxed Ordering)
+
+The NVIDIA kernel module can set the PCIe Relaxed Ordering attribute on the writes that the GPU starts. The
+attribute lets the host's root complex complete those writes out of order. The module does this only when
+`NVreg_EnablePCIERelaxedOrderingMode=1`. On EPYC hosts the setting is expected to raise PCIe Gen4 and Gen5
+throughput for peer-to-peer collectives and host-to-device copies. This repository has not yet measured the
+gain on this rig. The setting is recommended, not required: the launcher does not check it.
+
+Check the live value. It must print `1`:
+
+```bash
+grep EnablePCIERelaxedOrderingMode /proc/driver/nvidia/params
+```
+
+The bring-up preflight (`kimi-strata-direct/scripts/kimi-pro5000-preflight.sh`) reads the same file. It gives a
+WARN with the fix when the value is not `1`. It never fails on this check.
+
+To turn the setting on, put one line in `/etc/modprobe.d/nvidia-relaxed-ordering.conf`, then reboot:
+
+```bash
+echo 'options nvidia NVreg_EnablePCIERelaxedOrderingMode=1' | sudo tee /etc/modprobe.d/nvidia-relaxed-ordering.conf
+```
+
+If the initramfs loads the nvidia module, run `sudo update-initramfs -u` before the reboot. After the reboot,
+run the `grep` again and run the preflight. The root ports must also allow Relaxed Ordering. `sudo lspci -vvv`
+shows `RlxdOrd+` in each card's `DevCtl` line when they do.
+
+To undo the setting, delete the file and reboot. Undo it at once if new AER counts or NVRM Xid lines appear
+after the change, and report them.
+
 ## Live tuning through `/dev/shm`
 
 At startup the launcher writes the mode's values to two files. The engine reads them again while it serves, so a
@@ -204,34 +236,36 @@ Speed mode starts from `moe_cost_ratio` 0.12, `think_max_k` 6 and `answer_max_k`
 
 A third file, `/dev/shm/k31_matry_knobs`, sets the Matryoshka stripe schedule. This release does not change it.
 
-## Stage-k14 canary results
+## Canary results (`Weaver v0.14-blackwell` vs. `Weaver v0.15-blackwell`)
 
-Measured on `stage-k14` (`main @ eb802fd` + `kimi-cold-bw-scale-gpu3.patch`), `-ts 12,12,13,63`, `-c 163840`, `-ub 2048`, `DirectStore` (`48` mutable full-width seeds/layer, `276` spans, `0 B` bounce), `K31_STRATA_COLD_BALANCE=1`, `K31_STRATA_HETERO_HOT_BW=1`, `K31_ENABLE_SPARSE_Q8_MLA=1`, `K31_SHARED_FFN_Q6K_FUSED=1`, `K31_RES_MIX_FUSED=1`, `K31_KDA_6PROJ_FUSED=0`, `K31_STRATA_RESERVE_GPU3_MB=7000`, `0 B` swap:
+Measured on **`Kimi-K3.1-Pro-616E-IQ2_XXS-M12S`** (+ `DSpark-Q8_0` + `mmproj-F16`) with `-ts 12,12,13,63`, `-c 163840`, `DirectStore` (`48` mutable full-width seeds/layer, `276` spans, `0 B` bounce), `K31_STRATA_COLD_BALANCE=1`, `K31_STRATA_HETERO_HOT_BW=1`, `K31_ENABLE_SPARSE_Q8_MLA=1`, `K31_RES_MIX_FUSED=1`, `K31_KDA_6PROJ_FUSED=0`, `prior=0.07`, `0 B` swap:
 
-| Measure | `--regular` (`prior=0.07`) | Notes |
-| --- | ---: | --- |
-| Turn 1 prefill (cold, 5,081 tok) | **`152.65 tok/s`** | `182–195 tok/s` raw per 2,048-tok chunk + `~2.4 s` checkpoint save |
-| Turn 2 prefill (cached, +2,423 tok) | **`107.31 tok/s`** | `4,096` tokens reused from prefix cache |
-| Turn 1 decode (192 tok) | **`23.92 tok/s`** | `length` stop at `max_tokens=192` |
-| Turn 2 decode (136 tok) | **`28.97 tok/s`** | Clean stop; **2.16×** the 4× Ampere baseline (`13.41 tok/s`) |
-| Reasoning sanity (`17 × 23`) | **`31.06 tok/s`** | Returned exact `391` |
-| Hot-cache hit rate / misses/layer | **`90.0–91.2%`** (`4.2–5.1`) | `2.2–2.7 GB/step` PCIe H2D, `0 B` bounce, `0.0 µs` `pin_cp` |
-| Context length (cells) | **`163,840`** | Fits `148K+` in-prompt multi-turn workloads |
-| Post-canary VRAM used, `CUDA0 / 1 / 2` (MiB) | `22,750 / 22,938 / 23,134` | 24 GB Ampere cards |
-| Post-canary VRAM used, `CUDA3` (MiB) | `96,032` | 96 GB PRO 6000 Max-Q (`7,056` hot slots) |
-| Post-canary free VRAM, `CUDA0 / 1 / 2 / 3` (MiB) | `1,416 / 1,228 / 1,044 / 1,310` | All ranks >2× the `512 MiB` safety floor |
-| Host `MemAvailable` after pin (GiB) | **`76 GiB`** (`80 GiB` idle) | `>= 19 GiB` required (`392.0 GiB` cold store packed) |
-| Swap used | **`0 B`** | `MemorySwapMax=0`, host swap disabled |
-| Register spills in the release build | **`0`** | `107/107 sm_86` + `107/107 sm_120a` (`0` PTX) |
+| Measure | `Weaver v0.14-blackwell` (`-ub 2048`) | **`Weaver v0.15-blackwell` (`-ub 4096`)** | Notes |
+| --- | ---: | ---: | --- |
+| Cold boot time | `32m 19s` | **`25m 02s`** | 7 min faster |
+| Turn 1 prefill (cold, 5,081 tok) | `152.65 tok/s` | **`192.12 tok/s`** | **`213.77 tok/s`** raw 4K chunk; **2.0×** `v0.11-ampere` |
+| Turn 2 prefill (cached, +2,423 tok) | `107.31 tok/s` | **`176.83 tok/s`** | **+65%** over v0.14; **2.2×** `v0.11-ampere` |
+| Prefix-cache checkpoint save | `~2.42 s` (codec on) | **`0.25 s`** (`KDA_CODEC=0`) | **~10× faster** raw snapshot (`696 MB`) |
+| Turn 1 decode (192 tok) | `23.92 tok/s` | **`25.05 tok/s`** | `length` stop at `max_tokens=192` |
+| Turn 2 decode (136–192 tok) | `28.97 tok/s` | **`28.06 tok/s`** | **2.1×** `v0.11-ampere` (`13.41 tok/s`) |
+| Reasoning sanity (`17 × 23`) | `31.06 tok/s` | **`31.75 tok/s`** | Exact `391` |
+| Hot-cache hit rate (`M` misses/L) | `90.0–91.2%` (`4.2–5.1`) | **`89.1–89.5%`** (`4.9–5.4`) | `2.6–2.7 GB/step`, `0 B` bounce, `0.0 µs` `pin_cp` |
+| Drafted / emitted per step | `5.36 / 3.80` | **`5.60 / 4.32`** | All 6 draft positions accepting |
+| Hot slots (`CUDA0 / 1 / 2 / 3`) | `11,687` (`7,056` on `CUDA3`) | `9,958` (`6,535` on `CUDA3`) | `-ub 4096` compute buffer reserve |
+| Post-canary free VRAM (`CUDA0–3`, MiB) | `1,416 / 1,228 / 1,044 / 1,310` | **`1,124 / 1,124 / 1,126 / 1,086`** | Balanced across all 4 cards (>2× `512 MiB` floor) |
+| Host `MemAvailable` after pin (GiB) | `76 GiB` | **`60 GiB`** | `>= 19 GiB` required (`405.5 GiB` cold store) |
+| Swap used | `0 B` | **`0 B`** | `MemorySwapMax=0`, host swap disabled |
+| Register spills (`sm_86` / `sm_120a`) | `0` (`107/107`) | **`0` (`109/109`)** | `0` PTX |
 
 ## Release artifacts
 
 | Artifact | SHA-256 |
 | --- | --- |
 | `llama-server` (`86;120a`) | `0e44a8940224e6004ca1c738c968f70cc3b9b5813e6891f90201e1540d3745e9` |
-| `libk31_strata_direct.so` (`86;120a`, `stage-k14`) | `5c8690fad3c2c265dc5bace0e3f983a9094a01422035f7baae71af8f5ab4637c` |
+| `libk31_strata_direct.so` (`Weaver v0.15-blackwell`, `86;120a`) | `1a5458b3bed6234cd7d784df19fd8d61d420156dcd4cf08366d1d05373bde763` |
+| `libk31_strata_direct.so` (`Weaver v0.14-blackwell`, `86;120a`) | `5c8690fad3c2c265dc5bace0e3f983a9094a01422035f7baae71af8f5ab4637c` |
 | `source-index.tsv` (generated locally, not published) | Run `kimi-strata-direct/scripts/generate_source_index.py` |
-| `env-blackwell-pro6000-k14.sh` | Included in `blackwell/kimi-strata-direct/scripts/` |
+| `env-blackwell-pro6000-k14-ub4096.sh` (`v0.15` profile) | Included in `blackwell/kimi-strata-direct/scripts/` |
 | `llama.cpp` base revision | `b80ec40d090c71399d9eb42eed17f4575ddef97c` |
 
 ## Before you publish
@@ -257,11 +291,11 @@ CUDA_VISIBLE_DEVICES="" python3 -B scripts/test_release_audit.py
 
 ## Known limits
 
-- The adaptive cache and override limit are now **16,384 slots per rank** (up from 4,096/8,192), and `K31_STRATA_DIRECT_MUTABLE_FULL_PER_LAYER` accepts up to **64** (48 active in `stage-k14`).
-- Keep `K31_KDA_6PROJ_FUSED=0` when `K31_KDA_REPLAY_CONV_FUSED=1` is enabled (enabling `KDA_6PROJ` disables the replay convolution fusion).
-- Prefill speed is still constrained by `-ub 2048` and synchronous `~2.4 s` prefix-cache checkpoint saves between chunks; see [ROADMAP.md](../../ROADMAP.md) for the planned next-step improvements.
-- The `stage-k14` full multi-task quality sweep is currently running (task 1 completed at full score in 9m 30s).
+- The adaptive cache and override limit are **16,384 slots per rank**, and `K31_STRATA_DIRECT_MUTABLE_FULL_PER_LAYER` accepts up to **64** (`48` active in `v0.14` and `v0.15`).
+- Keep `K31_KDA_6PROJ_FUSED=0` (preserves `K31_KDA_REPLAY_CONV_FUSED=1`), `K31_SHARED_FFN_Q6K_FUSED=0`, `K31_LATENT_ROUTER_FUSED=0`, and `K31_DSA_QKV_FUSED=0` (see `docs/enq-fusion-audit.md`).
+- Keep `K31_KDA_STATE_CODEC=0` on 512 GiB hosts for **~10× faster** (`0.25 s` vs `2.42 s`) raw prefix-cache checkpoints (see `docs/sm120-aot-mxfp8-audit.md`).
+- `token_embd.weight` (`918.75 MiB`) is already in host RAM (`CPU_Mapped`); keep `output.weight` on `CUDA3` (see `docs/embedding-placement.md`).
 
 ## Rollback
 
-Remove the four-card UUID list and the env file, and use the frozen [`ampere/`](../../ampere/) release (`K31_CUDA_ARCHS=86`) on four 24 GB cards.
+Remove the four-card UUID list and env file, and use the frozen [`ampere/`](../../ampere/) release (`Weaver v0.11-ampere`, `K31_CUDA_ARCHS=86`) on four 24 GB cards.

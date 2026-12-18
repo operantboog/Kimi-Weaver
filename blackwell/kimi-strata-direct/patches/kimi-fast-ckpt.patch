@@ -1,0 +1,40 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2783,7 +2783,9 @@
+         // K31_KDA_PREFIX_CACHE_FIX: keep the checkpoint bytes under the budget, evicting the oldest before allocating
+         int k31_evicted = 0;
++        size_t target_bytes = 0;
+         if (g_k31pc.fix) {
++            target_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+             const int64_t new_bytes =
+-                (int64_t) llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) +
++                (int64_t) target_bytes +
+                 (ctx_dft ? (int64_t) llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0);
+             std::vector<int64_t> sizes;
+@@ -2855,5 +2857,24 @@
+         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+-
++
+-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        // Keep the existing raw fallback for grid saves only. Finish the snapshot before
++        // prefill mutates the context. No worker, borrowed tensors or pending publication.
++        static const bool fast = [] {
++            const char * value = std::getenv("K31_PREFIX_CKPT_ASYNC");
++            return value && std::strcmp(value, "1") == 0;
++        }();
++        if (fast && g_k31pc.fix && k31_kdaw::get().on) {
++            const int64_t start = ggml_time_us();
++            cur.data_tgt.resize(target_bytes);
++            const size_t written = llama_state_seq_get_data_ext(ctx_tgt, cur.data_tgt.data(), target_bytes,
++                                                               slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++            if (!target_bytes || written != target_bytes) {
++                GGML_ABORT("raw checkpoint size mismatch: expected %zu, got %zu", target_bytes, written);
++            }
++            if (g_k31pc.diag) {
++                SLT_INF(slot, "raw prefix target: %zu bytes in %.2f ms\n", written, (ggml_time_us() - start) / 1000.0);
++            }
++        } else {
++            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        }
+         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         // stash the draft's speculative state with the checkpoint

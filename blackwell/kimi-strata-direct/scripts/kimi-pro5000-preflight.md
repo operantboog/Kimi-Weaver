@@ -47,7 +47,8 @@ kimi-strata-direct/scripts/kimi-pro5000-preflight.sh --capture /var/tmp/pro5000-
 
 `--capture DIR` runs `nvidia-smi` (inventory query, `-q -d MEMORY`, `topo -m`, `topo -p2p r`, `topo -p2p w`),
 copies the sysfs `aer_dev_*` counters, saves the kernel log since boot (`dmesg --ctime`, or `journalctl -k -b`
-when dmesg is restricted) as `dmesg.txt`, lists the fatbins with `cuobjdump --list-elf`, then checks the folder.
+when dmesg is restricted) as `dmesg.txt`, copies `/proc/driver/nvidia/params` as `nvidia_params.txt`, lists the
+fatbins with `cuobjdump --list-elf`, then checks the folder.
 It opens no CUDA context and allocates nothing. It is safe beside a running server.
 `--from DIR` checks a captured folder with no GPU access at all. The unit tests use this path.
 The wrapper records the caller's `CUDA_DEVICE_ORDER`, then pins `PCI_BUS_ID` and empties
@@ -77,6 +78,7 @@ Options: `--expected-gpu auto|pro6000|pro5000`, `--buses 01 46 81 C1`, `--gpu3-b
 | AER on each bus | a nonfatal or fatal count is above 0 (correctable counts are a WARN) |
 | kernel log: no NVRM Xid | any `NVRM: Xid` line since boot (unreadable log is a WARN; a folder without `dmesg.txt` is a SKIP) |
 | kernel log: gpu_unlock lines | WARN only: every `gpu_unlock` line is listed for review before the first load |
+| PCIe Relaxed Ordering in the nvidia driver | WARN only: `EnablePCIERelaxedOrderingMode` is not `1`, missing, or the params file was unreadable. The detail gives the fix (below). A folder without `nvidia_params.txt` is a SKIP |
 | power limit on each bus | the enforced limit is above the cap (250 W by default) |
 | fatbin has sm_86 and sm_120 | a listed library has no SM86 or no SM120 cubin (no PTX JIT on the new card) |
 | VRAM budget at `-c 163840` | a projected low free is under 512 MiB, a reserve is above 24,576 MiB, or the payload is over the cap |
@@ -84,6 +86,15 @@ Options: `--expected-gpu auto|pro6000|pro5000`, `--buses 01 46 81 C1`, `--gpu3-b
 ECC mode and PCIe link width are recorded; a link below its maximum width is a WARN. An ECC mode change
 takes a reboot, and it moves the usable memory by about 3.8 GiB on the PRO 6000: plan with the mode the card
 will serve with.
+
+The Relaxed Ordering fix is one line in a new file, then a reboot:
+
+```bash
+echo 'options nvidia NVreg_EnablePCIERelaxedOrderingMode=1' | sudo tee /etc/modprobe.d/nvidia-relaxed-ordering.conf
+```
+
+If the initramfs loads the nvidia module, run `sudo update-initramfs -u` before the reboot. See
+[the release document](../../docs/blackwell-v1.0.md#recommended-linux-driver-setting-pcie-relaxed-ordering).
 
 ## VRAM budget at -c 163840 (A)
 

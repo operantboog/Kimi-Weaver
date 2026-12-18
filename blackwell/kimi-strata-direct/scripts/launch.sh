@@ -235,7 +235,44 @@ fi
 # these fragments export nothing, print nothing and leave the server's arguments as they were.
 case "${K31_PREFILL_PROFILE-}" in
     ""|0) ;;
-    ub256|ub512|ub1024|ub2048)
+    # ---- K31 SM120 PU-PROFILE BEGIN: ub4096 / ub8192 on the 168 GB rig, opt-in (review/kimi-launch-sm120/ub_budget.py) ----
+    # Main refuses them: on 4x 24 GB they fit no context. With the RTX PRO 6000 at rank 3 they fit -c 163840
+    # when the caller opens them with K31_ALLOW_LARGE_UBATCH=1, or gives all four reserves under policy 2.
+    # Then -b follows -ub (llama runs min(-b, -ub), and #152 needs -b to be a multiple of its grid),
+    # K31_STRATA_MAX_PREFILL defaults to -ub, and ub8192 needs at most 32 mutable full seeds a layer.
+#|    ub256|ub512|ub1024|ub2048)
+    ub256|ub512|ub1024|ub2048|ub4096|ub8192)
+        case "${K31_ALLOW_LARGE_UBATCH-}" in
+            0|1|"") ;;
+            *) echo "[FATAL] K31_ALLOW_LARGE_UBATCH must be unset, 0 or 1" >&2; exit 1 ;;
+        esac
+        if [[ "${K31_PREFILL_PROFILE}" == ub4096 || "${K31_PREFILL_PROFILE}" == ub8192 ]]; then
+            if [[ "${K31_ALLOW_LARGE_UBATCH-}" == 1 ]]; then
+                k31_sm120_gate="K31_ALLOW_LARGE_UBATCH=1"
+            elif [[ "${K31_STRATA_RESERVE_POLICY-}" == 2 && -n "${K31_STRATA_RESERVE_GPU0_MB-}" && -n "${K31_STRATA_RESERVE_GPU1_MB-}" &&
+                    -n "${K31_STRATA_RESERVE_GPU2_MB-}" && -n "${K31_STRATA_RESERVE_GPU3_MB-}" ]]; then
+                k31_sm120_gate="four reserves under K31_STRATA_RESERVE_POLICY=2"
+            else
+                echo "[FATAL] K31_PREFILL_PROFILE must be unset, 0, ub256, ub512, ub1024 or ub2048 (ub4096 does not fit; see review/kimi-prefill-ubatch-budget)" >&2
+                echo "[FATAL] On the 168 GB rig (RTX PRO 6000 at rank 3) ${K31_PREFILL_PROFILE} needs K31_ALLOW_LARGE_UBATCH=1, or all four K31_STRATA_RESERVE_GPU<n>_MB with K31_STRATA_RESERVE_POLICY=2 (review/kimi-launch-sm120)" >&2
+                exit 1
+            fi
+            k31_sm120_batch="${K31_PREFILL_PROFILE#ub}"
+            if [[ -z "${K31_STRATA_MAX_PREFILL-}" ]]; then
+                export K31_STRATA_MAX_PREFILL="${k31_sm120_batch}"
+            elif [[ ! "${K31_STRATA_MAX_PREFILL}" =~ ^[1-9][0-9]{3}$ ]] || (( K31_STRATA_MAX_PREFILL < k31_sm120_batch || K31_STRATA_MAX_PREFILL > 8192 )); then
+                echo "[FATAL] K31_STRATA_MAX_PREFILL='${K31_STRATA_MAX_PREFILL}' must be unset or from ${k31_sm120_batch} to 8192 under ${K31_PREFILL_PROFILE} (the engine clamps to 8192)" >&2
+                exit 1
+            fi
+            if [[ "${K31_PREFILL_PROFILE}" == ub8192 && "${K31_STRATA_DIRECT_FULL_SEEDS-}" == 1 ]] &&
+               ! { [[ "${K31_STRATA_DIRECT_MUTABLE_FULL_PER_LAYER:-1}" =~ ^[1-9][0-9]?$ ]] && (( ${K31_STRATA_DIRECT_MUTABLE_FULL_PER_LAYER:-1} <= 32 )); }; then
+                echo "[FATAL] K31_PREFILL_PROFILE=ub8192 needs K31_STRATA_DIRECT_MUTABLE_FULL_PER_LAYER from 1 to 32 (48 puts the DirectStore at about 435 GiB, over the 428 GiB cap)" >&2
+                exit 1
+            fi
+            echo "[Prefill profile] ${K31_PREFILL_PROFILE} opened by ${k31_sm120_gate}: -b ${k31_sm120_batch}, K31_STRATA_MAX_PREFILL=${K31_STRATA_MAX_PREFILL}"
+            unset k31_sm120_gate
+        fi
+    # ---- K31 SM120 PU-PROFILE END ----
         if [[ -n "${UBATCH_SIZE-}" && "${UBATCH_SIZE}" != "${K31_PREFILL_PROFILE#ub}" ]]; then
             echo "[FATAL] K31_PREFILL_PROFILE=${K31_PREFILL_PROFILE} sets UBATCH_SIZE=${K31_PREFILL_PROFILE#ub}; unset UBATCH_SIZE or give that value" >&2
             exit 1
@@ -1397,6 +1434,29 @@ if [[ -n "${K31_PREFILL_PROFILE-}" && "${K31_PREFILL_PROFILE}" != 0 ]]; then
         ub1024) k31_pu_floor=(2850 1650 3040 4890); k31_pu_ctx8=77824; k31_pu_ctx6=139264 ;;
         ub2048) k31_pu_floor=(2850 1650 3040 5010); k31_pu_ctx8=28672; k31_pu_ctx6=65536 ;;
     esac
+    # ---- K31 SM120 PU-LARGE BEGIN: ub4096 / ub8192 floors on 3x 24 GB + the RTX PRO 6000 at rank 3 (opt-in, PU-PROFILE) ----
+    # (A from C, review/kimi-launch-sm120/ub_budget.py) The stage-K14 run at -ub 2048, -c 163840 calibrates the
+    # model; the compute buffers double at 4096 and quadruple at 8192, and the pool and rank 3's re-reserve
+    # grow after registration. These floors keep a projected 1,000 MiB free on every card (the 900 MiB rule
+    # plus 100 for the (B) terms) under either -ts 12,12,13,63 or 15,15,15,55 and any mutable seed count the
+    # profile allows (64 at ub4096, 32 at ub8192). They are not measured at these sizes. They hold up to
+    # 163,840 cells, and the cold payload is left to the engine's cap from the pin, so
+    # K31_STRATA_PAYLOAD_CAP_FROM_PIN=1 is required.
+    case "${K31_PREFILL_PROFILE}" in
+        ub4096) k31_pu_floor=(2190 2220 2220 7380); k31_pu_ctx8=163840; k31_pu_ctx6=163840 ;;
+        ub8192) k31_pu_floor=(2590 2620 2610 8630); k31_pu_ctx8=163840; k31_pu_ctx6=163840 ;;
+    esac
+    if [[ "${K31_PREFILL_PROFILE}" == ub4096 || "${K31_PREFILL_PROFILE}" == ub8192 ]]; then
+        if [[ "${K31_STRATA_PAYLOAD_CAP_FROM_PIN-}" != 1 ]]; then
+            echo "[FATAL] K31_PREFILL_PROFILE=${K31_PREFILL_PROFILE} needs K31_STRATA_PAYLOAD_CAP_FROM_PIN=1: its DirectStore budget (review/kimi-launch-sm120/ub_budget.py) is the 168 GB rig's against the pin, not 427 GiB" >&2
+            exit 1
+        fi
+        if (( TOTAL_CTX > 163840 )); then
+            echo "[FATAL] K31_PREFILL_PROFILE=${K31_PREFILL_PROFILE} has floors up to 163840 cells and the context is ${TOTAL_CTX}: the DSA workspace grows with both" >&2
+            exit 1
+        fi
+    fi
+    # ---- K31 SM120 PU-LARGE END ----
     k31_pu_ub="${K31_PREFILL_PROFILE#ub}"
     # ---- K31 SM120 PU-WIDTH BEGIN: with K31_STRATA_MIXED_ARENA=0 the profile does not read the Tier-B width ----
     # The width-8 and width-6 limits model the mixed arena's frozen full records. With the mixed arena off
@@ -1449,7 +1509,8 @@ if [[ -n "${K31_PREFILL_PROFILE-}" && "${K31_PREFILL_PROFILE}" != 0 ]]; then
     fi
     # ---- K31 SM120 PU-GRID BEGIN: K31_KDA_PREFIX_SPLIT_UBATCH=1 (#216) allows a grid below -ub ----
     # #216 splits a microbatch at the grid points, so the grid need not be a multiple of -ub. It must still
-    # divide -b 2048, and the server that was built must read the switch (#216 is a standalone patch).
+    # divide -b (2048, or -ub under ub4096 / ub8192, PU-PROFILE), and the server that was built must read the
+    # switch (#216 is a standalone patch).
 #|    if [[ "${K31_KDA_PREFIX_CACHE_FIX-}" == 1 && -n "${K31_KDA_PREFIX_GRID-}" ]] &&
 #|       (( K31_KDA_PREFIX_GRID % k31_pu_ub != 0 || 2048 % K31_KDA_PREFIX_GRID != 0 )); then
 #|        echo "[FATAL] K31_KDA_PREFIX_GRID=${K31_KDA_PREFIX_GRID} must be a multiple of -ub ${k31_pu_ub} and divide -b 2048 (#152 refuses it after the load)" >&2
@@ -1458,13 +1519,13 @@ if [[ -n "${K31_PREFILL_PROFILE-}" && "${K31_PREFILL_PROFILE}" != 0 ]]; then
         exit 1
     fi
     if [[ "${K31_KDA_PREFIX_CACHE_FIX-}" == 1 && -n "${K31_KDA_PREFIX_GRID-}" && "${K31_KDA_PREFIX_SPLIT_UBATCH-}" == 1 ]] &&
-       (( K31_KDA_PREFIX_GRID % k31_pu_ub != 0 && 2048 % K31_KDA_PREFIX_GRID == 0 )); then
+       (( K31_KDA_PREFIX_GRID % k31_pu_ub != 0 && ${k31_sm120_batch:-2048} % K31_KDA_PREFIX_GRID == 0 )); then
         k31_optin_reads "$( [[ -e "${LLAMA_SRC}/build/bin/libllama-server-impl.so" ]] && echo "${LLAMA_SRC}/build/bin/libllama-server-impl.so" || echo "${LLAMA_SRC}/build/bin/llama-server" )" K31_KDA_PREFIX_SPLIT_UBATCH
         echo "[Prefill profile] #216 K31_KDA_PREFIX_SPLIT_UBATCH=1: grid ${K31_KDA_PREFIX_GRID} below -ub ${k31_pu_ub}, microbatches split at grid points"
     fi
     if [[ "${K31_KDA_PREFIX_CACHE_FIX-}" == 1 && -n "${K31_KDA_PREFIX_GRID-}" ]] &&
-       (( (K31_KDA_PREFIX_GRID % k31_pu_ub != 0 && ${K31_KDA_PREFIX_SPLIT_UBATCH:-0} != 1) || 2048 % K31_KDA_PREFIX_GRID != 0 )); then
-        echo "[FATAL] K31_KDA_PREFIX_GRID=${K31_KDA_PREFIX_GRID} must be a multiple of -ub ${k31_pu_ub} (or K31_KDA_PREFIX_SPLIT_UBATCH=1) and divide -b 2048 (#152 refuses it after the load)" >&2
+       (( (K31_KDA_PREFIX_GRID % k31_pu_ub != 0 && ${K31_KDA_PREFIX_SPLIT_UBATCH:-0} != 1) || ${k31_sm120_batch:-2048} % K31_KDA_PREFIX_GRID != 0 )); then
+        echo "[FATAL] K31_KDA_PREFIX_GRID=${K31_KDA_PREFIX_GRID} must be a multiple of -ub ${k31_pu_ub} (or K31_KDA_PREFIX_SPLIT_UBATCH=1) and divide -b ${k31_sm120_batch:-2048} (#152 refuses it after the load)" >&2
     # ---- K31 SM120 PU-GRID END ----
         exit 1
     fi
@@ -1477,7 +1538,10 @@ if [[ -n "${K31_PREFILL_PROFILE-}" && "${K31_PREFILL_PROFILE}" != 0 ]]; then
             EFFECTIVE_RESERVES[k31_pu_rank]="$(( k31_pu_floor[k31_pu_rank] > ENGINE_MIN_ARENA_RESERVE_MB ? k31_pu_floor[k31_pu_rank] : ENGINE_MIN_ARENA_RESERVE_MB ))"
         fi
     done
-    echo "[Prefill profile] ${K31_PREFILL_PROFILE}: -ub ${k31_pu_ub} -b 2048, draft -ub 256, ${k31_pu_fit}, floors ${k31_pu_floor[*]} MiB: ${k31_pu_changed[*]:-no reserve raised}"
+    # ---- K31 SM120 PU-ECHO BEGIN: the line names -b as run (-ub under ub4096 / ub8192, PU-PROFILE) ----
+#|    echo "[Prefill profile] ${K31_PREFILL_PROFILE}: -ub ${k31_pu_ub} -b 2048, draft -ub 256, ${k31_pu_fit}, floors ${k31_pu_floor[*]} MiB: ${k31_pu_changed[*]:-no reserve raised}"
+    echo "[Prefill profile] ${K31_PREFILL_PROFILE}: -ub ${k31_pu_ub} -b ${k31_sm120_batch:-2048}, draft -ub 256, ${k31_pu_fit}, floors ${k31_pu_floor[*]} MiB: ${k31_pu_changed[*]:-no reserve raised}"
+    # ---- K31 SM120 PU-ECHO END ----
     unset k31_pu_floor k31_pu_ctx k31_pu_ctx6 k31_pu_ctx8 k31_pu_w k31_pu_fit k31_pu_ub k31_pu_changed k31_pu_rank
 fi
 # ---- K31 PREFILL-UB RESERVES END ----
@@ -1600,7 +1664,28 @@ PROXY_PORT="${PROXY_PORT:-8085}"
 ANCHOR_MAX_GIB="${K31_ANCHOR_MAX_GIB:-${ANCHOR_MAX_RAM_GB:-${DEF_ANCHOR_MAX_RAM_GB}}}"
 LLAMA_CACHE_RAM_MIB="${LLAMA_CACHE_RAM_MIB:-${DEF_CACHE_RAM_MIB}}"
 LLAMA_CTX_CHECKPOINTS="${K31_CTX_CHECKPOINTS:-${LLAMA_CTX_CHECKPOINTS:-${DEF_CTX_CHECKPOINTS}}}"
+# ---- K31 SM120 CKPT-STEP BEGIN: K31_PREFIX_CKPT_MIN_STEP spaces the context checkpoints (opt-in) ----
+# Unset keeps main's --checkpoint-min-step (K31_CHECKPOINT_MIN_STEP, else 2048). With the #152 fix on, a
+# checkpoint is taken only on the prefix grid (-ub unless K31_KDA_PREFIX_GRID), at the first grid point, at the
+# last grid point below the prompt's end, and otherwise once n_tokens >= the last checkpoint + this step.
+# Each one is a synchronous copy of the recurrent state (about 502 MiB, 2.1 s median on stage-K14), so 4096
+# or 8192 saves half or three quarters of them in a long prefill at grid 2048. Follow-up turns still find the
+# checkpoint at the previous prompt's last grid point; only a reuse that branches earlier re-prefills more.
+#|CHECKPOINT_MIN_STEP="${K31_CHECKPOINT_MIN_STEP:-2048}"
 CHECKPOINT_MIN_STEP="${K31_CHECKPOINT_MIN_STEP:-2048}"
+if [[ -n "${K31_PREFIX_CKPT_MIN_STEP-}" ]]; then
+    if [[ ! "${K31_PREFIX_CKPT_MIN_STEP}" =~ ^(0|[1-9][0-9]{0,6})$ ]] || (( K31_PREFIX_CKPT_MIN_STEP > 1048576 )); then
+        echo "[FATAL] K31_PREFIX_CKPT_MIN_STEP='${K31_PREFIX_CKPT_MIN_STEP}' must be a whole number of tokens from 0 to 1048576" >&2
+        exit 1
+    fi
+    if [[ -n "${K31_CHECKPOINT_MIN_STEP-}" && "${K31_CHECKPOINT_MIN_STEP}" != "${K31_PREFIX_CKPT_MIN_STEP}" ]]; then
+        echo "[FATAL] K31_PREFIX_CKPT_MIN_STEP=${K31_PREFIX_CKPT_MIN_STEP} and K31_CHECKPOINT_MIN_STEP=${K31_CHECKPOINT_MIN_STEP} disagree; give one" >&2
+        exit 1
+    fi
+    CHECKPOINT_MIN_STEP="${K31_PREFIX_CKPT_MIN_STEP}"
+    echo "[Prefix checkpoints] --checkpoint-min-step ${CHECKPOINT_MIN_STEP} (K31_PREFIX_CKPT_MIN_STEP; 2048 without it)"
+fi
+# ---- K31 SM120 CKPT-STEP END ----
 
 export K31_STRATA_FREEZE_PREFILL=1
 
@@ -1784,6 +1869,24 @@ if [[ -n "${K31_PREFILL_PROFILE-}" && "${K31_PREFILL_PROFILE}" != 0 && "${SPEC_T
     SERVER_CMD+=(--spec-draft-n-ubatch 256)
 fi
 # ---- K31 PREFILL-UB SERVER END ----
+# ---- K31 SM120 UB-BATCH BEGIN: under ub4096 / ub8192 -b follows -ub (PU-PROFILE) ----
+# llama runs min(-b, -ub), so -ub 4096 with main's -b 2048 would still run 2048-token microbatches, and #152
+# refuses a -b that is not a multiple of its grid (-ub by default).
+if [[ -n "${k31_sm120_batch-}" ]]; then
+    k31_sm120_hits=0
+    for k31_sm120_i in "${!SERVER_CMD[@]}"; do
+        if [[ "${SERVER_CMD[k31_sm120_i]}" == -b ]]; then
+            SERVER_CMD[k31_sm120_i + 1]="${k31_sm120_batch}"
+            k31_sm120_hits=$(( k31_sm120_hits + 1 ))
+        fi
+    done
+    if (( k31_sm120_hits != 1 )); then
+        echo "[FATAL] expected one -b in the server command, found ${k31_sm120_hits}" >&2
+        exit 1
+    fi
+    unset k31_sm120_hits k31_sm120_i
+fi
+# ---- K31 SM120 UB-BATCH END ----
 
 echo "[5/5] Launching Kimi K3.1 Pro 616E Unrestricted + K31-Strata v12 (${K31_MODE}, ${SPEC_TYPE}, -sm ${SPLIT_MODE}) on :${SERVER_PORT} (Proxy on :${PROXY_PORT}, -lm ${LM_MODE})..."
 if (( FORCE_SINGLE_SOCKET_NODE >= 0 )); then
