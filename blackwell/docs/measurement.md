@@ -1,6 +1,6 @@
 # How to read the measurements
 
-[Overview](../README.md) · [Experiment history](field-notes.md) · [Calculator and data dictionary](../review/README.md)
+[Repository Overview](../../README.md) · [Serving Objective](serving-objective.md)
 
 ## Workstation and clocks
 

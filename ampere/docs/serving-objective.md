@@ -32,4 +32,4 @@ At 14, 20 and 25 committed tokens/s the entire system has about **71.43, 50 and 
 
 A case stopped at a historical 20 tok/s threshold stays stopped. It can justify a new quality experiment within today's range. Existing limits on context, bytes, precision, slots and duration continue to govern the specific experiments that registered them. A new target requires a named profile and fresh evidence. Never carry an earlier pass across a change of model, runtime, tokenizer, precision or scoring method.
 
-[Historical weights decision](quality-decision.md) · [Measurement record](measurement.md) · [Context calculations](context-and-weights.md) · [Review fixtures](../review/README.md)
+[Repository Overview](../../README.md) · [Measurement record](measurement.md)

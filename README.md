@@ -13,7 +13,7 @@ Both versions run the **exact same model pack** (`Kimi-K3.1-Pro-616E-IQ2_XXS-M12
 | Engine Release | Your GPUs | Total VRAM | Reading Speed *(5K cold / follow-up)* | Writing Speed *(canary / reasoning)* | Max Context | Status | Go To |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- | :---: |
 | **`Weaver v0.11-ampere`** | 2× RTX 3090 Ti + 2× RTX 3090 *(all 24 GB)* | **96 GB** | `95.7 / 80.7 tok/s` | `13.4–17.6 tok/s` | `139,264` | **Frozen & verified** *(passed 131K+ gate)* | [**`ampere/`**](ampere/) · [Setup Guide](ampere/docs/ampere-v1.0-frozen.md) |
-| **`Weaver v0.15-blackwell`** | 1× RTX PRO 6000 Max-Q *(96 GB)* + 3× RTX 3090-class *(24 GB)* | **168 GB** | **`192.1 / 176.8 tok/s`** *(`213.8` raw 4K)* | **`25.1–28.1 tok/s`** *(`31.8` reasoning)* | **`163,840`** | **Live-verified** *(full quality sweep running)* | [**`blackwell/`**](blackwell/) · [Setup Guide](blackwell/docs/blackwell-v1.0.md) |
+| **`Weaver v0.15-blackwell`** | 1× RTX PRO 6000 Max-Q *(96 GB)* + 3× RTX 3090-class *(24 GB)* | **168 GB** | **`192.1 / 176.8 tok/s`** *(`213.8` raw 4K)* | **`25.1–28.1 tok/s`** *(`31.8` reasoning)* | **`163,840`** | **Live-verified** *(canary & partial quality verified)* | [**`blackwell/`**](blackwell/) · [Setup Guide](blackwell/docs/blackwell-v1.0.md) |
 
 *(Prior milestone: `Weaver v0.14-blackwell` was the first `-ub 2048` blended Blackwell release at `152.7 / 107.3 tok/s` prefill and `23.9–29.0 tok/s` decode; `v0.15-blackwell` adds `-ub 4096`, overlapped CE prefill DMA, chunked peer reduction, 10× faster raw checkpoints, and automatic shared-FFN dispatch.)*
 

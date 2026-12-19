@@ -1,6 +1,6 @@
 # Weaver v0.15-blackwell — Blended Blackwell + Ampere (`1× RTX PRO 6000 + 3× RTX 3090-class`)
 
-**Status: live-verified canary (`stage-k15`, `109/109` kernels per arch, `0` spills on `sm_86` and `sm_120a`); full quality sweep currently running.**
+**Status: live-verified (`stage-k15`, `109/109` kernels per arch, `0` spills on `sm_86` and `sm_120a`; canary and partial multi-domain quality verified).**
 
 This release brings **Weaver** for **`Kimi-K3.1-Pro-616E-IQ2_XXS-M12S`** (+ `DSpark-Q8_0` + `mmproj-F16`) from four 24 GB Ampere cards (96 GB total) to a blended **168 GB** rig. One 96 GB Blackwell card (RTX PRO 6000 Max-Q) takes rank 3 (`CUDA3`) and holds most of the layers and hot experts (`6,535` of `9,958` full-width slots at `-ub 4096`, or `7,056` of `11,687` at `-ub 2048`). Three 24 GB Ampere cards keep ranks 0 to 2. The frozen four-card Ampere release (`Weaver v0.11-ampere`) lives under [`ampere/`](../../ampere/).
 
@@ -17,7 +17,7 @@ This release brings **Weaver** for **`Kimi-K3.1-Pro-616E-IQ2_XXS-M12S`** (+ `DSp
 
 The engine numbers the cards by PCI bus order. The 96 GB card must be the fourth card, `CUDA3`, because the
 tensor split, the reserves and the slot plan give rank 3 the largest share. The planned split is
-`-ts 12,12,13,63` ([stage-k13 budget](../review/kimi-stage-k13-sm120-budget/README.md)).
+`-ts 12,12,13,63` (configured in `kimi-strata-direct/scripts/env-blackwell-pro6000-k14-ub4096.sh`).
 
 ## Setup
 
@@ -82,8 +82,7 @@ CUDA_VISIBLE_DEVICES="" kimi-strata-direct/scripts/build.sh
 
 `build.sh` hides the GPUs while it builds. The launcher passes the same `K31_CUDA_ARCHS` to the llama.cpp
 build. Use the bare `86;120a` form: the launcher shares the list between CMake and nvcc, and a CMake-only
-spelling such as `86-real` breaks nvcc. The [dual-architecture audit](../review/kimi-sm120-dual-arch-audit/README.md)
-used CUDA 13.5.
+spelling such as `86-real` breaks nvcc. The dual-architecture audit used CUDA 13.5.
 
 **The release build must have zero register spills.** Check the ptxas log that `build.sh` writes for the
 Strata library:
@@ -92,8 +91,7 @@ Strata library:
 grep -cE '[1-9][0-9]* bytes spill (stores|loads)' kimi-strata-direct/scripts/ptxas.log   # must print 0
 ```
 
-The [dual-architecture audit](../review/kimi-sm120-dual-arch-audit/README.md) runs the same count over the
-staged ggml build (`check.py --logs`). It found two FP32 residual-mix kernels that spill on `sm_120` without
+The dual-architecture audit runs the same count over the staged ggml build (`check.py --logs`). It found two FP32 residual-mix kernels that spill on `sm_120` without
 the [residual-mix patch](../kimi-strata-direct/patches/kimi-res-mix-sm120-launch-bounds.patch). Any nonzero
 count means a kernel spills and the build is not the release build.
 
@@ -115,13 +113,14 @@ move or are rewritten.
 
 ### 5. Launch
 
-The launcher is `kimi-strata-direct/scripts/launch.sh`. The release settings live in
-`kimi-strata-direct/scripts/env-blackwell-pro6000-k14.sh`: the tensor split, context, batch sizes, per-card
-reserves and arena slots for this rig. Load the env file into the environment, then start the launcher:
+The launcher is `kimi-strata-direct/scripts/launch.sh`. The `v0.15` release settings (`-ub 4096`) live in
+`kimi-strata-direct/scripts/env-blackwell-pro6000-k14-ub4096.sh` (with the earlier `v0.14` `-ub 2048` profile in
+`env-blackwell-pro6000-k14.sh`): the tensor split, context, batch sizes, per-card reserves and arena slots for this
+rig. Load the env file into the environment, then start the launcher:
 
 ```bash
 set -a
-. kimi-strata-direct/scripts/env-blackwell-pro6000-k14.sh
+. kimi-strata-direct/scripts/env-blackwell-pro6000-k14-ub4096.sh
 set +a
 export K31_GPU_TEARDOWN_MARKER=<path the caller removes on teardown>
 kimi-strata-direct/scripts/launch.sh --regular
