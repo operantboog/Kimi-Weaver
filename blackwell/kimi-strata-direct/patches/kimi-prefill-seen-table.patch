@@ -1,0 +1,50 @@
+--- a/k31_strata_backend.cu
++++ b/k31_strata_backend.cu
+@@ -6273,6 +6273,34 @@
+     uint8_t  seen_width_[K31_MAX_LAYERS][K31_MAX_EXPS] = {};   // last large pass, 0 = unused
+     uint16_t seen_tiles_[K31_MAX_LAYERS][K31_MAX_EXPS] = {};
+     bool     seen_[K31_MAX_LAYERS] = {};
++    // K31_STRATA_PREFILL_SEEN_FILE=path: keep the learned table across restarts. A hint only: it picks what is loaded early.
++    const char* seen_path_ = std::getenv("K31_STRATA_PREFILL_SEEN_FILE");
++    bool seen_dirty_ = false, seen_loaded_ = seen_load();
++    static constexpr uint32_t kSeenMagic[4] = {0x4b333153u, 1u, uint32_t(K31_MAX_LAYERS), uint32_t(K31_MAX_EXPS)};
++    bool seen_load() {
++        FILE* fp = seen_path_ && *seen_path_ ? std::fopen(seen_path_, "rb") : nullptr;
++        if (!fp) return false;
++        uint32_t h[4] = {}; uint8_t end = 0;
++        bool ok = std::fread(h, sizeof(h), 1, fp) == 1 && !std::memcmp(h, kSeenMagic, sizeof(h)) &&
++                  std::fread(seen_width_, sizeof(seen_width_), 1, fp) == 1 && std::fread(seen_tiles_, sizeof(seen_tiles_), 1, fp) == 1 &&
++                  std::fread(seen_, sizeof(seen_), 1, fp) == 1 && std::fread(&end, 1, 1, fp) == 0;
++        std::fclose(fp);
++        for (auto& row : seen_width_) for (auto& w : row) ok = ok && w <= 12;
++        if (!ok) { std::memset(seen_width_, 0, sizeof(seen_width_)); std::memset(seen_tiles_, 0, sizeof(seen_tiles_)); std::fill(std::begin(seen_), std::end(seen_), false); }
++        fprintf(stderr, "[K31-Strata SEEN] %s %s\n", ok ? "loaded" : "ignored a file that does not fit:", seen_path_);
++        return ok;
++    }
++    void seen_save() {
++        if (!seen_path_ || !*seen_path_ || !seen_dirty_) return;
++        seen_dirty_ = false;
++        const std::string tmp = std::string(seen_path_) + ".tmp";
++        FILE* fp = std::fopen(tmp.c_str(), "wb");
++        if (!fp) { seen_path_ = nullptr; return; }
++        bool ok = std::fwrite(kSeenMagic, sizeof(kSeenMagic), 1, fp) == 1 && std::fwrite(seen_width_, sizeof(seen_width_), 1, fp) == 1 &&
++                  std::fwrite(seen_tiles_, sizeof(seen_tiles_), 1, fp) == 1 && std::fwrite(seen_, sizeof(seen_), 1, fp) == 1;
++        ok = std::fclose(fp) == 0 && ok;
++        if (!ok || std::rename(tmp.c_str(), seen_path_) != 0) std::remove(tmp.c_str());
++    }
+     std::thread pf_thread_;
+     std::mutex pf_mtx_; std::condition_variable pf_cv_;
+     int  pf_job_ = -1; bool pf_busy_ = false, pf_stop_ = false;
+@@ -6602,10 +6630,12 @@
+                 for (int e = 0; e < K31_MAX_EXPS; ++e) {
+                     const bool used = e < E && exp_cnt[e] > 0;
+                     // Widest seen so far: spare link time during the dense stage is cheaper than a miss.
++                    if (used && (lstate.matryoshka_12s ? exp_req_stripes[e] : 12) > seen_width_[il][e]) seen_dirty_ = true;
+                     if (used) seen_width_[il][e] = std::max(seen_width_[il][e], uint8_t(lstate.matryoshka_12s ? exp_req_stripes[e] : 12));
+                     seen_tiles_[il][e] = used ? uint16_t(std::min(65535, exp_tile_stripes[e])) : 0;
+                 }
+             }
++            if (il == K31_MOE_LAYERS && seen_dirty_) seen_save();
+             const int sched_teams = std::max(1, cpu_threads_ / pool_.ccd_team_size(cpu_threads_));
+             std::array<int, K31_MAX_EXPS> pref_prefix{};
+             for (int e : cold_cands) if (pf_hit(e)) {

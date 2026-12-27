@@ -1,6 +1,6 @@
 # Kimi-Weaver
 
-**Run `Kimi-K3.1-Pro-616E-IQ2_XXS-M12S` (1.93T parameters) on a single workstation — reading at ~192–214 tok/s, writing at ~25–32 tok/s, with 164K context and zero swap.**
+**Run `Kimi-K3.1-Pro-616E-IQ2_XXS-M12S` (1.93T parameters) on a single workstation — reading 4K prompts at ~720 tok/s, writing at ~21–30 tok/s, with 164K context and zero swap.**
 
 **Weaver** is a custom multi-GPU inference engine for single-socket **ASRock Rack ROMED8-2T** workstations (AMD EPYC 7543, 512 GB DDR4-3200 ECC RAM, 4× unshared PCIe 4.0 ×16 GPUs). This repository contains **only clean, finished release builds** — no scratch development files or messy history.
 
@@ -14,6 +14,7 @@ Both versions run the **exact same model pack** (`Kimi-K3.1-Pro-616E-IQ2_XXS-M12
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- | :---: |
 | **`Weaver v0.11-ampere`** | 2× RTX 3090 Ti + 2× RTX 3090 *(all 24 GB)* | **96 GB** | `95.7 / 80.7 tok/s` | `13.4–17.6 tok/s` | `139,264` | **Frozen & verified** *(passed 131K+ gate)* | [**`ampere/`**](ampere/) · [Setup Guide](ampere/docs/ampere-v1.0-frozen.md) |
 | **`Weaver v0.15-blackwell`** | 1× RTX PRO 6000 Max-Q *(96 GB)* + 3× RTX 3090-class *(24 GB)* | **168 GB** | **`192.1 / 176.8 tok/s`** *(`213.8` raw 4K)* | **`25.1–28.1 tok/s`** *(`31.8` reasoning)* | **`163,840`** | **Live-verified** *(canary & partial quality verified)* | [**`blackwell/`**](blackwell/) · [Setup Guide](blackwell/docs/blackwell-v1.0.md) |
+| **`Weaver v0.16-blackwell`** *(newest)* | Same cards as v0.15 | **168 GB** | **`716–727 tok/s`** raw 4K *(v0.15 in the same test: `202–219`)* | **`20.8–29.5 tok/s`** *(v0.15 in the same test: `17.4–24.0`)* | **`163,840`** | **Live-verified** *(speed, image, 155K prompt)* | [Changes and build](blackwell/docs/blackwell-v0.16.md) |
 
 *(Prior milestone: `Weaver v0.14-blackwell` was the first `-ub 2048` blended Blackwell release at `152.7 / 107.3 tok/s` prefill and `23.9–29.0 tok/s` decode; `v0.15-blackwell` adds `-ub 4096`, overlapped CE prefill DMA, chunked peer reduction, 10× faster raw checkpoints, and automatic shared-FFN dispatch.)*
 

@@ -1,0 +1,726 @@
+--- a/k31_strata_backend.cu
++++ b/k31_strata_backend.cu
+@@ -20,6 +20,7 @@
+ #include "k31_hot_iq2_v2_stitch.hpp"
+ #include "k31_hot_iq2_imma_v3.cuh"
+ #include "k31_hot_iq2_imma_v4_sm86.cuh"
++#include "k31_prefill_wide.cuh"
+ #include "ggml.h"
+ #include "ggml-backend.h"
+ 
+@@ -72,6 +73,7 @@
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <condition_variable>
+ #include <unordered_map>
+ #include <vector>
+ #include "k31_cold_dispatch_balancer.hpp"
+@@ -2548,6 +2550,15 @@
+     int          dev_id = 0;
+     cudaStream_t hot_stream  = nullptr;
+     cudaStream_t dma_stream  = nullptr;
++    // Prefill prefetch: experts of the NEXT layer, uploaded while its dense stage runs.
++    // Slots follow the staging tail, so d_raw_stage-relative index is K31_STAGING_SLOTS + i.
++    cudaStream_t pf_stream = nullptr;
++    cudaEvent_t  pf_ev[64] = {};          // one per 8 slots, in upload order
++    int          pf_count = 0;
++    int          pf_slots = 0;
++    float        pf_speed = 1.0f;         // relative expert throughput, for the split between cards
++    void*        d_island = nullptr;      // K31_STRATA_PREFILL_ISLAND_AR scratch
++    cudaEvent_t  ev_island[6] = {};       // [0..1] thirds sent, [2..5] slices in host memory
+     cudaStream_t cold_stream = nullptr;
+     cudaEvent_t  ev_meta_ready   = nullptr;
+     cudaEvent_t  ev_hot_done     = nullptr;
+@@ -2593,6 +2604,10 @@
+     DecodeMetaBlob*    h_meta_pinned = nullptr;
+     DecodeMetaBlob*    d_meta = nullptr;
+     PrefillWavePinned* h_pref_pinned = nullptr;      // Per-GPU pinned hot prefill metadata
++    // K31_STRATA_PREFILL_WIDE=1 only. Banks: 0 and 1 hot, 2 and 3 cold.
++    k31_prefill_wide::Wave* h_wide = nullptr;
++    k31_prefill_wide::Wave* d_wide = nullptr;
++    bool wide_sm120 = false;
+     PrefillWavePinned* h_pref_cold_pinned = nullptr; // Per-GPU 2-bank ping-pong cold prefill metadata
+ 
+     // v10 Pillar #2: Owner-GPU fast Q8_1 input quantize + logits readback + output staging
+@@ -2678,6 +2693,23 @@
+         dst[i] = __ll2float_rn(sum) * k31_exact_sum::kInvScale;
+     }
+ }
++
++// Island reduce: ranks 0..2 share direct links, the owner (last rank) does not. The island adds
++// ((0+a)+b)+c by thirds, so the owner ingests one tensor. Rounding order equals reduce() above.
++template<class Cell>
++__global__ void island_add(const Cell* a, const Cell* b, const Cell* c, Cell* dst, int count) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= count) return;
++    if constexpr (sizeof(Cell) == sizeof(float)) dst[i] = __fadd_rn(__fadd_rn(__fadd_rn(0.0f, a[i]), b[i]), c[i]);
++    else dst[i] = a[i] + b[i] + c[i];
++}
++template<class Cell>
++__global__ void owner_add(const Cell* island, const Cell* own, float* dst, int count) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= count) return;
++    if constexpr (sizeof(Cell) == sizeof(float)) dst[i] = __fadd_rn(island[i], own[i]);
++    else dst[i] = __ll2float_rn(island[i] + own[i]) * k31_exact_sum::kInvScale;
++}
+ } // namespace k31_prefill_ar
+ 
+ static int hot_variant(const char* v2, const char* v3, const char* v4 = nullptr) {
+@@ -2869,6 +2901,57 @@
+     uint8_t hot[616];
+ };
+ 
++// Caller plus n-1 helpers. Helpers spin for a short while after each layer, then sleep.
++struct CardLaunch {
++    static constexpr int kMax = 8;
++    const bool on = [] { const char* v = std::getenv("K31_STRATA_PARALLEL_LAUNCH"); return v && std::strcmp(v, "1") == 0; }();
++    using Fn = void (*)(void*, int);
++    std::vector<std::thread> helpers;
++    std::mutex m; std::condition_variable cv;
++    alignas(64) std::atomic<uint64_t> epoch{0};
++    alignas(64) std::atomic<int> left{0};
++    std::atomic<int> sleeping{0};
++    std::atomic<bool> stop{false};
++    Fn fn = nullptr; void* arg = nullptr; int n = 0;
++    void loop(int g) {
++        uint64_t seen = 0;
++        while (true) {
++            const auto t0 = std::chrono::steady_clock::now();
++            for (int i = 0; epoch.load(std::memory_order_acquire) == seen && !stop.load(std::memory_order_relaxed); ++i) {
++                _mm_pause();
++                if ((i & 1023) || std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(5)) continue;
++                std::unique_lock<std::mutex> lk(m);
++                sleeping.fetch_add(1);
++                cv.wait(lk, [&] { return epoch.load() != seen || stop.load(); });
++                sleeping.fetch_sub(1);
++            }
++            if (stop.load()) return;
++            seen = epoch.load(std::memory_order_acquire);
++            if (g < n) fn(arg, g);
++            left.fetch_sub(1, std::memory_order_acq_rel);
++        }
++    }
++    void run(int cards, Fn f, void* a) {
++        while (int(helpers.size()) < cards - 1) {
++            const int g = int(helpers.size());
++            // A helper created later must not mistake an old epoch for new work.
++            GGML_ASSERT(epoch.load() == 0);
++            helpers.emplace_back([this, g] { loop(g); });
++        }
++        fn = f; arg = a; n = cards - 1;
++        left.store(int(helpers.size()), std::memory_order_relaxed);
++        epoch.fetch_add(1);                     // seq_cst: pairs with the sleeping count
++        if (sleeping.load()) { std::lock_guard<std::mutex> lk(m); cv.notify_all(); }
++        f(a, cards - 1);
++        while (left.load(std::memory_order_acquire)) _mm_pause();
++    }
++    ~CardLaunch() {
++        { std::lock_guard<std::mutex> lk(m); stop.store(true); }
++        cv.notify_all();
++        for (auto& t : helpers) t.join();
++    }
++};
++
+ class K31StrataRuntime {
+ public:
+     static K31StrataRuntime& instance() {
+@@ -2917,14 +3000,14 @@
+     const uint8_t* mapped_pin_span(PinSpans::const_iterator it, int rank) const {
+         auto& span = it->second;
+         if (!span.allow_sm_dma) return nullptr;
+-        if (!(span.mapped_checked & (1u << rank))) {
++        if (!(__atomic_load_n(&span.mapped_checked, __ATOMIC_ACQUIRE) & (1u << rank))) {
+             void* mapped = nullptr;
+             if (cudaHostGetDevicePointer(&mapped, reinterpret_cast<void*>(it->first), 0) != cudaSuccess) {
+                 cudaGetLastError();
+                 mapped = nullptr;
+             }
+             span.mapped[rank] = static_cast<const uint8_t*>(mapped);
+-            span.mapped_checked |= 1u << rank;
++            __atomic_fetch_or(&span.mapped_checked, 1u << rank, __ATOMIC_ACQ_REL);
+         }
+         return span.mapped[rank];
+     }
+@@ -5513,9 +5596,9 @@
+         const bool time_transfer = prof_enabled_ || time_events;
+         // Submit the first copy wave on every rank before enqueuing any rank's
+         // compute kernels. Independent copy engines can start together.
+-        for (int g = 0; g < n_gpus_; ++g) {
++        const auto launch_first_wave = [&](int g) {
+             const int n_cold = int(gpu_cold[g].size());
+-            if (!n_cold) continue;
++            if (!n_cold) return;
+             auto& ctx = gpus_[g];
+             K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
+             if (time_transfer) K31_CUDA_CHECK(cudaEventRecord(ctx.ev_h2d_begin, ctx.dma_stream));
+@@ -5527,12 +5610,12 @@
+             if (dma_wave_end[g] == n_cold && time_transfer) {
+                 K31_CUDA_CHECK(cudaEventRecord(ctx.ev_h2d_end, ctx.dma_stream));
+             }
+-        }
++        };
+ 
+-        for (int g = 0; g < n_gpus_; ++g) {
++        const auto launch_card = [&](int g) {
+             const int n_hot  = (int)gpu_hot[g].size();
+             const int n_cold = (int)gpu_cold[g].size();
+-            if (n_hot == 0 && n_cold == 0) continue;
++            if (n_hot == 0 && n_cold == 0) return;
+ 
+             auto& ctx = gpus_[g];
+             K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
+@@ -5733,6 +5816,15 @@
+                 fetch_rank_output(ctx, n_tok, ctx.hot_stream);
+                 K31_CUDA_CHECK(cudaEventRecord(ctx.ev_done, ctx.hot_stream));
+             }
++        };
++        // K31_STRATA_PARALLEL_LAUNCH=1: one thread per card. Each call touches only its own card's
++        // context, so the queued work is the same as in the serial order.
++        if (card_launch_.on && n_gpus_ > 1 && n_gpus_ <= CardLaunch::kMax && !use_mxfp4_down && !dma_stats()) {
++            auto both = [&](int g) { launch_first_wave(g); launch_card(g); };
++            card_launch_.run(n_gpus_, [](void* f, int g) { (*static_cast<decltype(both)*>(f))(g); }, &both);
++        } else {
++            for (int g = 0; g < n_gpus_; ++g) launch_first_wave(g);
++            for (int g = 0; g < n_gpus_; ++g) launch_card(g);
+         }
+ 
+         // K31_STRATA_ADAPTIVE_CACHE: close the layer on the adapter and, with
+@@ -6014,6 +6106,87 @@
+     //   - Retained cold prefix slots, independent ping-pong metadata, calibrated byte/tile LPT costs
+     // ------------------------------------------------------------------------
+     // Keep expert grouping intact. A late CSR wave can update any token.
++    // Lazy setup; false keeps the chunked path.
++    int island_state_ = -1;
++    void* h_island_ = nullptr;
++    template<class Cell> bool island_ready(int owner) {
++        if (island_state_ >= 0) return island_state_ == int(sizeof(Cell));
++        island_state_ = 0;
++        const char* v = std::getenv("K31_STRATA_PREFILL_ISLAND_AR");
++        if (!v || v[0] != '1' || n_gpus_ != 4 || owner != 3) return false;
++        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) if (a != b) {
++            int ok = 0;
++            K31_CUDA_CHECK(cudaDeviceCanAccessPeer(&ok, gpus_[a].dev_id, gpus_[b].dev_id));
++            if (!ok) return false;
++            K31_CUDA_CHECK(cudaSetDevice(gpus_[a].dev_id));
++            const cudaError_t e = cudaDeviceEnablePeerAccess(gpus_[b].dev_id, 0);
++            if (e == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError(); else K31_CUDA_CHECK(e);
++        }
++        const size_t third = size_t((max_prefill_tok_ + 2) / 3 + 1) * K31_DIM * sizeof(Cell);
++        const size_t full = size_t(max_prefill_tok_) * K31_DIM * sizeof(Cell);
++        for (int g = 0; g < 4; ++g) {
++            K31_CUDA_CHECK(cudaSetDevice(gpus_[g].dev_id));
++            K31_CUDA_CHECK(cudaMalloc(&gpus_[g].d_island, g == owner ? full : 3 * third));
++            for (auto& e : gpus_[g].ev_island) K31_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
++        }
++        K31_CUDA_CHECK(cudaHostAlloc(&h_island_, full, cudaHostAllocPortable));
++        island_state_ = int(sizeof(Cell));
++        fprintf(stderr, "[K31-Strata] prefill island reduce on: cell=%zu\n", sizeof(Cell));
++        return true;
++    }
++    template<class Cell> void prefill_island_ar(int b0, int B, int owner, cudaStream_t out, float* dst, const int* cold) {
++        auto part = [&](int g) -> Cell* {
++            if constexpr (sizeof(Cell) == sizeof(float)) return gpus_[g].d_out_hot;
++            else return reinterpret_cast<Cell*>(gpus_[g].d_out_fix + k31_exact_sum::kHeaderCells);
++        };
++        auto stream = [&](int g) { return cold[g] ? gpus_[g].cold_stream : gpus_[g].hot_stream; };
++        const size_t cap = size_t((max_prefill_tok_ + 2) / 3 + 1) * K31_DIM;
++        const int lo[4] = {0, int(int64_t(B) / 3), int(int64_t(B) * 2 / 3), B};
++        // Slot k-1 of rank p holds the piece from rank (p+k)%3; slot 2 holds the sum.
++        for (int q = 0; q < 3; ++q) {
++            K31_CUDA_CHECK(cudaSetDevice(gpus_[q].dev_id));
++            for (int k = 1; k < 3; ++k) {
++                const int p = (q + 3 - k) % 3;
++                const size_t n = size_t(lo[p + 1] - lo[p]) * K31_DIM;
++                if (n) K31_CUDA_CHECK(cudaMemcpyPeerAsync(static_cast<Cell*>(gpus_[p].d_island) + (k - 1) * cap, gpus_[p].dev_id,
++                                                          part(q) + size_t(lo[p]) * K31_DIM, gpus_[q].dev_id, n * sizeof(Cell), stream(q)));
++                K31_CUDA_CHECK(cudaEventRecord(gpus_[q].ev_island[k - 1], stream(q)));
++            }
++        }
++        for (int p = 0; p < 3; ++p) {
++            K31_CUDA_CHECK(cudaSetDevice(gpus_[p].dev_id));
++            Cell* own = static_cast<Cell*>(gpus_[p].d_island);
++            const Cell* in[3];
++            in[p] = part(p) + size_t(lo[p]) * K31_DIM;
++            for (int k = 1; k < 3; ++k) {
++                in[(p + k) % 3] = own + (k - 1) * cap;
++                K31_CUDA_CHECK(cudaStreamWaitEvent(stream(p), gpus_[(p + k) % 3].ev_island[k - 1], 0));
++            }
++            const int n = (lo[p + 1] - lo[p]) * K31_DIM;
++            if (n) k31_prefill_ar::island_add<Cell><<<(n + 255) / 256, 256, 0, stream(p)>>>(in[0], in[1], in[2], own + 2 * cap, n);
++            K31_CUDA_CHECK(cudaGetLastError());
++        }
++        K31_CUDA_CHECK(cudaSetDevice(gpus_[owner].dev_id));
++        K31_CUDA_CHECK(cudaStreamWaitEvent(out, gpus_[owner].ev_done, 0));
++        constexpr int slices = 4;
++        Cell* host = static_cast<Cell*>(h_island_);
++        Cell* land = static_cast<Cell*>(gpus_[owner].d_island);
++        for (int k = 0; k < slices; ++k) for (int p = 0; p < 3; ++p) {
++            const int rows = lo[p + 1] - lo[p], x = rows * k / slices, y = rows * (k + 1) / slices;
++            if (x == y) continue;
++            const size_t at = size_t(lo[p] + x) * K31_DIM, n = size_t(y - x) * K31_DIM;
++            K31_CUDA_CHECK(cudaSetDevice(gpus_[p].dev_id));
++            K31_CUDA_CHECK(cudaMemcpyAsync(host + at, static_cast<Cell*>(gpus_[p].d_island) + 2 * cap + size_t(x) * K31_DIM,
++                                           n * sizeof(Cell), cudaMemcpyDeviceToHost, stream(p)));
++            K31_CUDA_CHECK(cudaEventRecord(gpus_[p].ev_island[2 + k], stream(p)));
++            K31_CUDA_CHECK(cudaSetDevice(gpus_[owner].dev_id));
++            K31_CUDA_CHECK(cudaStreamWaitEvent(out, gpus_[p].ev_island[2 + k], 0));
++            K31_CUDA_CHECK(cudaMemcpyAsync(land + at, host + at, n * sizeof(Cell), cudaMemcpyHostToDevice, out));
++            k31_prefill_ar::owner_add<Cell><<<(int(n) + 255) / 256, 256, 0, out>>>(land + at, part(owner) + at, dst + size_t(b0) * K31_DIM + at, int(n));
++            K31_CUDA_CHECK(cudaGetLastError());
++        }
++    }
++
+     template<class Cell>
+     void prefill_chunked_ar(int b0, int B, int owner, cudaStream_t out, float* dst,
+                             int nr, const int* ranks, cudaStream_t const* streams, float* const* dsts,
+@@ -6030,7 +6203,9 @@
+         // All cold bank waits have been submitted. Reuse ev_pref_dma as
+         // per-bank arrival (sender) and release (owner) events. Each wait
+         // captures its record before that event is recorded again.
+-        for (int first = 0; first < B; first += Slice::rows) {
++        const bool island = !cpu && nr <= 1 && island_ready<Cell>(owner);
++        if (island) prefill_island_ar<Cell>(b0, B, owner, out, dst, cold);
++        for (int first = 0; !island && first < B; first += Slice::rows) {
+             const Slice s(b0, B, first);
+             const Cell* part[4];
+             for (int g = 0; g < 4; ++g) {
+@@ -6082,6 +6257,117 @@
+         }
+     }
+ 
++    // The packed wave shares the lifetime of the tile metadata it is built from:
++    // both are copied on `stream` before the event that frees the host bank.
++    // ---- Next-layer prefetch (K31_STRATA_PREFILL_PREFETCH_SLOTS, default 0 = off) ----
++    // At thousands of tokens nearly every expert of a layer is used, so its cold experts can be
++    // uploaded before routing is known. A miss or a too-narrow guess takes the normal cold path.
++    int  pf_slots_ = [] { const char* v = std::getenv("K31_STRATA_PREFILL_PREFETCH_SLOTS"); return v ? std::clamp(std::atoi(v), 0, 512) : 0; }();
++    int  pf_slots_sm120_ = [this] { const char* v = std::getenv("K31_STRATA_PREFILL_PREFETCH_SLOTS_SM120"); return v ? std::clamp(std::atoi(v), 1, 512) : pf_slots_; }();
++    float pf_speed_sm120_ = [] { const char* v = std::getenv("K31_STRATA_PREFILL_SM120_SPEED"); return v ? std::clamp(float(std::atof(v)), 0.25f, 8.0f) : 1.0f; }();
++    int  pf_min_tok_ = [] { const char* v = std::getenv("K31_STRATA_PREFILL_PREFETCH_MIN_TOK"); return v ? std::atoi(v) : 2048; }();
++    int  pf_il_ = -1;                          // layer held by the prefetch slots
++    int8_t  pf_gpu_[K31_MAX_EXPS];
++    int16_t pf_slot_[K31_MAX_EXPS];
++    uint8_t pf_width_[K31_MAX_EXPS];
++    uint8_t  seen_width_[K31_MAX_LAYERS][K31_MAX_EXPS] = {};   // last large pass, 0 = unused
++    uint16_t seen_tiles_[K31_MAX_LAYERS][K31_MAX_EXPS] = {};
++    bool     seen_[K31_MAX_LAYERS] = {};
++    std::thread pf_thread_;
++    std::mutex pf_mtx_; std::condition_variable pf_cv_;
++    int  pf_job_ = -1; bool pf_busy_ = false, pf_stop_ = false;
++    struct PfJoin { K31StrataRuntime* r; ~PfJoin() { r->prefetch_shutdown(); } } pf_join_{this};
++    void prefetch_shutdown() {
++        { std::lock_guard<std::mutex> lk(pf_mtx_); pf_stop_ = true; }
++        pf_cv_.notify_all(); if (pf_thread_.joinable()) pf_thread_.join();
++    }
++    void prefetch_wait() {
++        if (!pf_thread_.joinable()) return;
++        std::unique_lock<std::mutex> lk(pf_mtx_); pf_cv_.wait(lk, [&] { return !pf_busy_; });
++    }
++    void prefetch_start(int il) {
++        if (pf_slots_ <= 0 || il >= K31_MAX_LAYERS || !seen_[il] || !layer_exp_desc_[il] || n_gpus_ <= 0) return;
++        prefetch_wait();
++        if (!pf_thread_.joinable()) pf_thread_ = std::thread([this] {
++            std::unique_lock<std::mutex> lk(pf_mtx_);
++            while (true) {
++                pf_cv_.wait(lk, [&] { return pf_busy_ || pf_stop_; });
++                if (pf_stop_) return;
++                const int job = pf_job_;
++                lk.unlock(); prefetch_run(job); lk.lock();
++                pf_busy_ = false; pf_cv_.notify_all();
++            }
++        });
++        { std::lock_guard<std::mutex> lk(pf_mtx_); pf_job_ = il; pf_busy_ = true; }
++        pf_cv_.notify_all();
++    }
++    void prefetch_run(int il) {
++        const ExpertHostDesc* desc = layer_exp_desc_[il];
++        std::fill(std::begin(pf_gpu_), std::end(pf_gpu_), int8_t(-1));
++        std::vector<int> cand;
++        for (int e = 0; e < K31_MAX_EXPS; ++e) {
++            const int w = seen_width_[il][e];
++            if (!w || !expert_range_is_pinned(desc[e], 0, size_t(w) * K31_STRIPE_BYTES)) continue;
++            if (cache_gpu_[il][e] >= 0 && cache_slot_[il][e] >= 0 &&
++                (!mixed_arena_ || k31_mixed_arena::covers(resident_stripes_[il][e], w))) continue;
++            cand.push_back(e);
++        }
++        // Heaviest first: they fill the earliest waves and are the least likely to go unused.
++        std::sort(cand.begin(), cand.end(), [&](int a, int b) {
++            return seen_tiles_[il][a] != seen_tiles_[il][b] ? seen_tiles_[il][a] > seen_tiles_[il][b] : a < b; });
++        double load[8] = {};
++        for (int e = 0; e < K31_MAX_EXPS; ++e)  // resident experts already claim their card
++            if (cache_gpu_[il][e] >= 0 && seen_width_[il][e]) load[cache_gpu_[il][e]] += seen_tiles_[il][e] / gpus_[cache_gpu_[il][e]].pf_speed;
++        for (int g = 0; g < n_gpus_; ++g) {
++            gpus_[g].pf_count = 0;
++            K31_CUDA_CHECK(cudaSetDevice(gpus_[g].dev_id));
++            // The previous layer's readers of these slots.
++            K31_CUDA_CHECK(cudaStreamWaitEvent(gpus_[g].pf_stream, gpus_[g].ev_done, 0));
++        }
++        for (int e : cand) {
++            int g = -1;
++            for (int i = 0; i < n_gpus_; ++i)
++                if (gpus_[i].pf_count < gpus_[i].pf_slots && (g < 0 || load[i] < load[g])) g = i;
++            if (g < 0) break;
++            auto& ctx = gpus_[g];
++            const int slot = ctx.pf_count++;
++            const int w = seen_width_[il][e];
++            K31_CUDA_CHECK(cudaSetDevice(ctx.dev_id));
++            upload_expert_h2d(desc[e], ctx.d_raw_stage + size_t(K31_STAGING_SLOTS + slot) * K31_EXP_BYTES,
++                              nullptr, ctx.pf_stream, w, nullptr, g, 0);
++            load[g] += seen_tiles_[il][e] / ctx.pf_speed;
++            pf_gpu_[e] = int8_t(g); pf_slot_[e] = int16_t(slot); pf_width_[e] = uint8_t(w);
++            if (slot % 8 == 7) K31_CUDA_CHECK(cudaEventRecord(ctx.pf_ev[slot / 8], ctx.pf_stream));
++        }
++        for (int g = 0; g < n_gpus_; ++g) if (gpus_[g].pf_count % 8) {
++            K31_CUDA_CHECK(cudaSetDevice(gpus_[g].dev_id));
++            K31_CUDA_CHECK(cudaEventRecord(gpus_[g].pf_ev[gpus_[g].pf_count / 8], gpus_[g].pf_stream));
++        }
++        pf_il_ = il;
++    }
++
++    void stage_wide(GpuWorkerCtx& ctx, int bank, const int* slots, const int* stripes, const int* tmap, const float* w,
++                    int nt, bool hot, cudaStream_t stream) {
++        auto offset = [&](int slot) -> uint64_t {
++            return hot && !ctx.slot_byte_offsets.empty() ? ctx.slot_byte_offsets[slot] : uint64_t(slot) * K31_EXP_BYTES;
++        };
++        if (!k31_prefill_wide::pack(slots, stripes, tmap, w, nt, offset, ctx.h_wide[bank])) {
++            fprintf(stderr, "[K31-Strata FATAL] wide prefill: tiles are not width-descending per expert\n");
++            std::abort();
++        }
++        K31_CUDA_CHECK(cudaMemcpyAsync(ctx.d_wide + bank, ctx.h_wide + bank, sizeof(k31_prefill_wide::Wave),
++                                       cudaMemcpyHostToDevice, stream));
++    }
++    void launch_wide(GpuWorkerCtx& ctx, int bank, const uint8_t* arena, int8_t* hq, float* hd,
++                     float beta, float linear, cudaStream_t stream) {
++        k31_prefill_wide::Args p{};
++        p.arena = arena; p.xq = ctx.d_xq; p.xd = ctx.d_xd; p.hq = hq; p.hd = hd;
++        p.out = ctx.d_out_fix ? nullptr : ctx.d_out_hot;
++        p.fixed = ctx.d_out_fix;
++        p.beta = beta; p.linear = linear;
++        K31_CUDA_CHECK(k31_prefill_wide::launch(p, ctx.h_wide[bank], ctx.d_wide + bank, ctx.wide_sm120, stream, [] {}));
++    }
++
+     void forward_prefill_grouped(const k31_strata_layer_args& args,
+                                  const float* routed_in, const float* logits, const float* bias,
+                                  int total_tok, float* dst_out,
+@@ -6171,12 +6457,13 @@
+             if (cuda_io) {
+                 auto& octx = gpus_[owner_g];
+                 K31_CUDA_CHECK(cudaSetDevice(octx.dev_id));
+-                strata_quantize_q8_kernel<<<B * (K31_DIM / 256), 256, 0, owner_stream>>>(
+-                    routed_in + (size_t)b0 * K31_DIM, 1, B, K31_DIM, octx.d_xq, octx.d_xd);
+-                K31_CUDA_CHECK(cudaMemcpyAsync(pref_xq_pinned_, octx.d_xq, (size_t)B * K31_DIM, cudaMemcpyDeviceToHost, owner_stream));
+-                K31_CUDA_CHECK(cudaMemcpyAsync(pref_xd_pinned_, octx.d_xd, (size_t)B * (K31_DIM / 256) * sizeof(float), cudaMemcpyDeviceToHost, owner_stream));
+-                K31_CUDA_CHECK(cudaMemcpyAsync(pref_logits_pinned_, logits + (size_t)b0 * E, (size_t)B * E * sizeof(float), cudaMemcpyDeviceToHost, owner_stream));
+-                K31_CUDA_CHECK(cudaStreamSynchronize(owner_stream));
++                if (begun_il_ == il && begun_tok_ == B && b0 == 0) {
++                    K31_CUDA_CHECK(cudaEventSynchronize(octx.ev_in_ready));
++                } else {
++                    publish_prefill_input(octx, routed_in + (size_t)b0 * K31_DIM, logits + (size_t)b0 * E, B, E, owner_stream);
++                    K31_CUDA_CHECK(cudaStreamSynchronize(owner_stream));
++                }
++                begun_il_ = -1;
+                 xq_ptr = pref_xq_pinned_;
+                 xd_ptr = pref_xd_pinned_;
+                 l_sub  = pref_logits_pinned_;
+@@ -6303,13 +6590,32 @@
+             double pref_gpu_load[8] = {};
+             for (int g = 0; g < n_gpus_; ++g)
+                 for (int e : gpu_hot_exps[g])
+-                    pref_gpu_load[g] += exp_tile_stripes[e] * pref_cost.gpu_us_per_tile_stripe;
++                    pref_gpu_load[g] += exp_tile_stripes[e] * pref_cost.gpu_us_per_tile_stripe / gpus_[g].pf_speed;
+             double pref_cpu_load = 0;
+             size_t pref_bytes[8] = {};
+             int pref_copies[8] = {};
++            prefetch_wait();
++            const bool pf_on = pf_slots_ > 0 && pf_il_ == il;
++            auto pf_hit = [&](int e) { return pf_on && pf_gpu_[e] >= 0 && pf_width_[e] >= exp_req_stripes[e]; };
++            if (pf_slots_ > 0 && B >= pf_min_tok_) {
++                seen_[il] = true;
++                for (int e = 0; e < K31_MAX_EXPS; ++e) {
++                    const bool used = e < E && exp_cnt[e] > 0;
++                    // Widest seen so far: spare link time during the dense stage is cheaper than a miss.
++                    if (used) seen_width_[il][e] = std::max(seen_width_[il][e], uint8_t(lstate.matryoshka_12s ? exp_req_stripes[e] : 12));
++                    seen_tiles_[il][e] = used ? uint16_t(std::min(65535, exp_tile_stripes[e])) : 0;
++                }
++            }
+             const int sched_teams = std::max(1, cpu_threads_ / pool_.ccd_team_size(cpu_threads_));
+             std::array<int, K31_MAX_EXPS> pref_prefix{};
++            for (int e : cold_cands) if (pf_hit(e)) {
++                gpu_cold_exps[pf_gpu_[e]].push_back(e);
++                pref_gpu_load[pf_gpu_[e]] += exp_tile_stripes[e] * pref_cost.gpu_us_per_tile_stripe / gpus_[pf_gpu_[e]].pf_speed;
++            }
++            for (int g = 0; g < n_gpus_; ++g)
++                std::sort(gpu_cold_exps[g].begin(), gpu_cold_exps[g].end(), [&](int a, int b) { return pf_slot_[a] < pf_slot_[b]; });
+             for (int e : cold_cands) {
++                if (pf_hit(e)) continue;
+                 int best_g = -1;
+                 double best_finish = 1e300;
+                 const int visible_mask = (1 << n_gpus_) - 1;
+@@ -6326,19 +6632,19 @@
+                     bool all_busy = n_gpus_ > 1;
+                     for (int rank = 0; rank < n_gpus_; ++rank) all_busy &= rank == g || pref_copies[rank] > 0;
+                     const auto copy = cold_copy_finish(g, candidate, pref_bytes, pref_copies, all_busy);
+-                    const double finish = pref_gpu_load[g] + compute + copy.finish_ns / 1000.0;
++                    const double finish = pref_gpu_load[g] + compute / gpus_[g].pf_speed + copy.finish_ns / 1000.0;
+                     if (best_g < 0 || finish < best_finish) { best_finish = finish; best_g = g; }
+                 }
+                 const double cpu_finish = pref_cpu_load + pref_cost.cpu_cost(exp_tile_stripes[e]) / sched_teams;
+                 const bool wider_than_resident = mixed_arena_ && resident_stripes_[il][e] > 0 &&
+                     !k31_mixed_arena::covers(resident_stripes_[il][e], exp_req_stripes[e]);
+-                if (n_gpus_ == 0 || (!gpu_experts_only_ && !wider_than_resident && !lstate.any_unpinned &&
++                if (n_gpus_ == 0 || (!gpu_experts_only_ && !prefill_gpu_only_ && !wider_than_resident && !lstate.any_unpinned &&
+                                      cpu_threads_ >= 3 && cpu_finish < best_finish)) {
+                     cpu_cold_exps.push_back(e);
+                     pref_cpu_load = cpu_finish;
+                 } else {
+                     gpu_cold_exps[best_g].push_back(e);
+-                    pref_gpu_load[best_g] += compute;
++                    pref_gpu_load[best_g] += compute / gpus_[best_g].pf_speed;
+                     pref_bytes[best_g] += candidate;
+                     ++pref_copies[best_g];
+                 }
+@@ -6606,9 +6912,13 @@
+                     if (lstate.matryoshka_12s) {
+                         K31_CUDA_CHECK(cudaMemcpyAsync(ctx.d_hot_pref_stripes, hp->stripes, (size_t)nt * sizeof(int), cudaMemcpyHostToDevice, ctx.hot_stream));
+                     }
++                    const bool wide = prefill_wide_ && lstate.matryoshka_12s && !use_mxfp4_down;
++                    if (wide) stage_wide(ctx, bank, hp->slots, hp->stripes, hp->tmap, hp->w, nt, true, ctx.hot_stream);
+                     if (prefill_overlap_) K31_CUDA_CHECK(cudaEventRecord(ctx.ev_hot_meta[bank], ctx.hot_stream));
+ 
+-                    if (lstate.matryoshka_12s) {
++                    if (wide) {
++                        launch_wide(ctx, bank, ctx.d_arena, ctx.d_hq_hot, ctx.d_hd_hot, args.situ_beta, args.situ_linear_beta, ctx.hot_stream);
++                    } else if (lstate.matryoshka_12s) {
+                         strata_fused_gate_up_situ_imma_kernel<4, false, true><<<dim3(K31_INTER / 16, nt), 128, 0, ctx.hot_stream>>>(
+                             ctx.d_arena, K31_EXP_BYTES, ctx.d_slots, ctx.d_tok_map, ctx.d_weights,
+                             nt, K31_INTER, K31_DIM, ctx.d_xq, ctx.d_xd,
+@@ -6674,6 +6984,7 @@
+                     Up uploads[kBankStg];
+                     int tile_exp[kBankTiles];
+                     std::array<bool, K31_STAGING_SLOTS> used{};
++                    int pf_last = -1;
+                 };
+                 ColdWave wave[8];
+ 
+@@ -6703,12 +7014,15 @@
+                         const int cnt = exp_cnt[e];
+                         if (wave[g].n_tiles >= kBankTiles) break;
+                         const bool continuation = cold_tok_off[g] != 0;
+-                        const int stg = cold_slots[g].acquire(bank, continuation, wave[g].used);
++                        const bool pf = pf_hit(e);
++                        const int stg = pf ? K31_STAGING_SLOTS + pf_slot_[e]
++                                           : cold_slots[g].acquire(bank, continuation, wave[g].used);
+                         if (stg < 0) break;
+-                        wave[g].used[stg] = true;
++                        if (pf) wave[g].pf_last = std::max(wave[g].pf_last, int(pf_slot_[e]));
++                        else wave[g].used[stg] = true;
+                         any_cold = true;
+                         const int up_stripes = lstate.matryoshka_12s ? exp_req_stripes[e] : 12;
+-                        if (!continuation) {
++                        if (!continuation && !pf) {
+                             wave[g].uploads[wave[g].n_uploads++] = {stg, e, up_stripes};
+                             uint8_t* p_dst = ctx.h_raw_pinned + (size_t)stg * K31_EXP_BYTES;
+                             stage_expert_range(exp_descs[e], p_dst, pref_prefix[e], up_stripes, cjobs);
+@@ -6734,7 +7048,7 @@
+                             }
+                             off += tile.count;
+                         }
+-                        cold_slots[g].finish(stg, off < cnt);
++                        if (!pf) cold_slots[g].finish(stg, off < cnt);
+                         if (off >= cnt) {
+                             cold_cur[g]++;
+                             cold_tok_off[g] = 0;
+@@ -6798,15 +7112,22 @@
+                     }
+                     K31_CUDA_CHECK(cudaMemcpyAsync(d_tmap_ptr,   hp->tmap    + tile_base * 8, (size_t)nt * 8 * sizeof(int), cudaMemcpyHostToDevice, ctx.dma_stream));
+                     K31_CUDA_CHECK(cudaMemcpyAsync(d_w_ptr,      hp->w       + tile_base * 8, (size_t)nt * 8 * sizeof(float), cudaMemcpyHostToDevice, ctx.dma_stream));
++                    const bool wide = prefill_wide_ && lstate.matryoshka_12s && !use_mxfp4_down;
++                    if (wide) stage_wide(ctx, 2 + bank, hp->slots + tile_base, hp->stripes + tile_base, hp->tmap + tile_base * 8,
++                                         hp->w + tile_base * 8, nt, false, ctx.dma_stream);
+                     K31_CUDA_CHECK(cudaEventRecord(ctx.ev_pref_dma[bank], ctx.dma_stream));
+ 
+                     if (cold_waves[g] == 0) {
+                         K31_CUDA_CHECK(cudaStreamWaitEvent(ctx.cold_stream, ctx.ev_meta_ready, 0));
+                     }
+                     K31_CUDA_CHECK(cudaStreamWaitEvent(ctx.cold_stream, ctx.ev_pref_dma[bank], 0));
++                    if (wave[g].pf_last >= 0)
++                        K31_CUDA_CHECK(cudaStreamWaitEvent(ctx.cold_stream, ctx.pf_ev[wave[g].pf_last / 8], 0));
+ 
+                     // Dedicated ctx.d_gate_cold / ctx.d_hq_cold / ctx.d_hd_cold allows cold_stream IMMA to overlap hot_stream IMMA!
+-                    if (lstate.matryoshka_12s) {
++                    if (wide) {
++                        launch_wide(ctx, 2 + bank, ctx.d_raw_stage, ctx.d_hq_cold, ctx.d_hd_cold, args.situ_beta, args.situ_linear_beta, ctx.cold_stream);
++                    } else if (lstate.matryoshka_12s) {
+                         strata_fused_gate_up_situ_imma_kernel<4, false, true><<<dim3(K31_INTER / 16, nt), 128, 0, ctx.cold_stream>>>(
+                             ctx.d_raw_stage, K31_EXP_BYTES, d_slot_ptr, d_tmap_ptr, d_w_ptr,
+                             nt, K31_INTER, K31_DIM, ctx.d_xq, ctx.d_xd,
+@@ -6895,6 +7216,7 @@
+                     trace_output(il, b0 / chunk_limit, true, y_sub, B);
+                 }
+                 K31_CUDA_CHECK(cudaSetDevice(prev_dev));
++                if (B >= pf_min_tok_ && b0 + B >= total_tok) prefetch_start(il + 1);
+                 continue;
+             }
+             if (!cpu_cold_exps.empty()) {
+@@ -6937,6 +7259,44 @@
+     // ------------------------------------------------------------------------
+     // WP4-S6: Lockstep Multi-Rank Tensor-Parallel CUDA Stream Custom-Op Dispatcher
+     // ------------------------------------------------------------------------
++    int begun_il_ = -1, begun_tok_ = 0;
++    int owner_index(int dev) const { for (int g = 0; g < n_gpus_; ++g) if (gpus_[g].dev_id == dev) return g; return -1; }
++    void publish_decode_input(GpuWorkerCtx& octx, const float* d_x, const float* d_l, int tok, int n_expert, cudaStream_t st) {
++        if (wait_trace_) K31_CUDA_CHECK(cudaEventRecord(octx.ev_in_begin, st));
++        strata_quantize_q8_kernel<<<tok * (K31_DIM / 256), 256, 0, st>>>(d_x, 1, tok, K31_DIM, octx.d_in_q8->xq, octx.d_in_q8->xd);
++        K31_CUDA_CHECK(cudaMemcpyAsync(octx.h_in_rb_pinned->logits, d_l, (size_t)tok * n_expert * sizeof(float), cudaMemcpyDeviceToHost, st));
++        K31_CUDA_CHECK(cudaMemcpyAsync(&octx.h_in_rb_pinned->q8, octx.d_in_q8, offsetof(OwnerInQ8Blob, xq) + (size_t)tok * K31_DIM, cudaMemcpyDeviceToHost, st));
++    }
++    void publish_prefill_input(GpuWorkerCtx& octx, const float* d_x, const float* d_l, int B, int E, cudaStream_t st) {
++        strata_quantize_q8_kernel<<<B * (K31_DIM / 256), 256, 0, st>>>(d_x, 1, B, K31_DIM, octx.d_xq, octx.d_xd);
++        K31_CUDA_CHECK(cudaMemcpyAsync(pref_xq_pinned_, octx.d_xq, (size_t)B * K31_DIM, cudaMemcpyDeviceToHost, st));
++        K31_CUDA_CHECK(cudaMemcpyAsync(pref_xd_pinned_, octx.d_xd, (size_t)B * (K31_DIM / 256) * sizeof(float), cudaMemcpyDeviceToHost, st));
++        K31_CUDA_CHECK(cudaMemcpyAsync(pref_logits_pinned_, d_l, (size_t)B * E * sizeof(float), cudaMemcpyDeviceToHost, st));
++    }
++    // Any case not handled here leaves begun_il_ unset and the layer publishes its own input as before.
++    bool begin_layer(int n_ranks, int owner_g, int dev, cudaStream_t st, const ggml_tensor* dst, const k31_strata_layer_args& a) {
++        begun_il_ = -1;
++        const ggml_tensor* x = dst->src[0]; const ggml_tensor* l = dst->src[1];
++        if (owner_g < 0 || n_ranks != 1 || !x || !l || l->ne[2] > 1 || a.n_expert <= 0 || a.n_expert > K31_MAX_EXPS || route_probe_fp_) return true;
++        const int il = a.il - 1000, tok = (int)x->ne[1];
++        if (tok <= 0) return true;
++        const bool decode = !mul1_active(il, a.n_expert) && tok <= K31_MAX_TOK && !late_active(il, a.n_expert);
++        const bool prefill = tok > K31_MAX_TOK && !mul1_active(il, a.n_expert) && !late_active(il, a.n_expert) &&
++                             tok <= std::min(max_prefill_tok_, k31_prefill::kMaxAssignments / std::max(1, a.n_expert_used));
++        if (!decode && !prefill) return true;
++        int prev = 0; cudaGetDevice(&prev);
++        if (prefill) ensure_prefill_cuda_buffers();
++        prefetch_wait();
++        auto& octx = gpus_[owner_g];
++        K31_CUDA_CHECK(cudaSetDevice(dev));
++        if (decode) publish_decode_input(octx, (const float*)x->data, (const float*)l->data, tok, a.n_expert, st);
++        else publish_prefill_input(octx, (const float*)x->data, (const float*)l->data, tok, a.n_expert, st);
++        K31_CUDA_CHECK(cudaEventRecord(octx.ev_in_ready, st));
++        begun_il_ = il; begun_tok_ = tok;
++        K31_CUDA_CHECK(cudaSetDevice(prev));
++        return true;
++    }
++
+     bool forward_cuda_tp(int n_ranks, const int* phys_devs, cudaStream_t const* streams, ggml_tensor* const* dsts) {
+         ensure_initialized();
+         if (n_ranks <= 0 || n_ranks > 8 || !phys_devs || !streams || !dsts || n_gpus_ <= 0) return false;
+@@ -6960,6 +7320,9 @@
+         k31_ggml_map_custom3_op_params p{};
+         std::memcpy(&p, dst0->op_params, sizeof(p));
+         const auto* args = static_cast<const k31_strata_layer_args*>(p.userdata);
++        // Begin marker from K31_STRATA_SHEXP_OVERLAP=1: publish the router inputs and return, so the
++        // caller can queue the shared experts behind them. The layer's own call then waits on an event.
++        if (args && args->il >= 1000) return begin_layer(n_ranks, owner_index(phys_devs[0]), phys_devs[0], streams[0], dst0, *args);
+         const ggml_tensor* routed_in   = dst0->src[0];
+         const ggml_tensor* logits      = dst0->src[1];
+         const ggml_tensor* s2          = dst0->src[2];
+@@ -7004,20 +7367,16 @@
+             auto& octx = gpus_[owner_g];
+             K31_CUDA_CHECK(cudaSetDevice(phys_dev0));
+ 
+-            // Under K31_STRATA_WAIT_TRACE=1 the stream reaches this event when the dense work
+-            // issued before the layer has finished, so the card's own time for the input's
+-            // kernel and copies can be told apart from the wait for that dense work.
+-            if (wait_trace_) K31_CUDA_CHECK(cudaEventRecord(octx.ev_in_begin, stream0));
+-            strata_quantize_q8_kernel<<<total_tok * (K31_DIM / 256), 256, 0, stream0>>>(
+-                d_x, 1, total_tok, K31_DIM, octx.d_in_q8->xq, octx.d_in_q8->xd);
+             const bool do_probe = (probe_id_t != nullptr && route_probe_fp_ != nullptr && route_probe_steps_ < 64 && !multi_seq);
+-            const size_t q8_active_bytes = offsetof(OwnerInQ8Blob, xq) + (size_t)total_tok * K31_DIM;
+-            K31_CUDA_CHECK(cudaMemcpyAsync(octx.h_in_rb_pinned->logits, d_l, (size_t)total_tok * args->n_expert * sizeof(float), cudaMemcpyDeviceToHost, stream0));
+-            K31_CUDA_CHECK(cudaMemcpyAsync(&octx.h_in_rb_pinned->q8, octx.d_in_q8, q8_active_bytes, cudaMemcpyDeviceToHost, stream0));
+-            if (do_probe) {
+-                K31_CUDA_CHECK(cudaMemcpyAsync(octx.h_in_rb_pinned->probe_id7168, probe_id_t->data, (size_t)total_tok * 7168 * sizeof(float), cudaMemcpyDeviceToHost, stream0));
++            const bool begun = begun_il_ == args->il && begun_tok_ == total_tok;
++            begun_il_ = -1;
++            if (!begun) {
++                publish_decode_input(octx, d_x, d_l, total_tok, args->n_expert, stream0);
++                if (do_probe) {
++                    K31_CUDA_CHECK(cudaMemcpyAsync(octx.h_in_rb_pinned->probe_id7168, probe_id_t->data, (size_t)total_tok * 7168 * sizeof(float), cudaMemcpyDeviceToHost, stream0));
++                }
++                K31_CUDA_CHECK(cudaEventRecord(octx.ev_in_ready, stream0));
+             }
+-            K31_CUDA_CHECK(cudaEventRecord(octx.ev_in_ready, stream0));
+ 
+             // Read only under K31_STRATA_WAIT_TRACE=1.
+             k31_strata_fable::EntryWaits entry_waits;
+@@ -7132,6 +7491,7 @@
+     bool   trimmed_pinning_cache_ = false;
+ 
+     PinnedSpinPool pool_;
++    CardLaunch card_launch_;
+     int   n_gpus_             = 0;
+     struct H2dTiming {
+         double overhead_ns = 0;
+@@ -7155,6 +7515,9 @@
+     bool auto_dma_ = false;
+     bool prefill_dma_ce_ = false;
+     bool prefill_overlap_ = false;
++    bool prefill_wide_ = false;
++    // K31_STRATA_PREFILL_GPU_ONLY=1: prefill gives no expert to the CPU teams. Decode is unchanged.
++    const bool prefill_gpu_only_ = [] { const char* v = std::getenv("K31_STRATA_PREFILL_GPU_ONLY"); return v && std::strcmp(v, "1") == 0; }();
+     int auto_sm_max_stripes_ = 6;
+     bool coalesce_seams_ = false;
+     mutable std::array<bool, 8> ce_seam_rejected_{};
+@@ -8152,6 +8515,14 @@
+             prefill_overlap_ = prefill_dma_ce_ && std::strcmp(value, "1") == 0;
+             if (prefill_overlap_) fprintf(stderr, "[K31-Strata v12] Grouped prefill CE overlap enabled\n");
+         }
++        if (const char* value = std::getenv("K31_STRATA_PREFILL_WIDE")) {
++            if (std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0) {
++                fprintf(stderr, "[K31-Strata FATAL] K31_STRATA_PREFILL_WIDE must be 0 or 1\n");
++                std::abort();
++            }
++            prefill_wide_ = std::strcmp(value, "1") == 0;
++            if (prefill_wide_) fprintf(stderr, "[K31-Strata v12] Grouped prefill wide kernels enabled\n");
++        }
+         std::memset(cache_gpu_,         -1, sizeof(cache_gpu_));
+         std::memset(cache_slot_,        -1, sizeof(cache_slot_));
+         std::memset(crf_,                0, sizeof(crf_));
+@@ -8597,6 +8968,15 @@
+             }
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_pref_pinned, (prefill_overlap_ ? 2 : 1) * sizeof(PrefillWavePinned), cudaHostAllocPortable));
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_pref_cold_pinned, sizeof(PrefillWavePinned), cudaHostAllocPortable));
++            if (prefill_wide_) {
++                int major = 0, minor = 0;
++                K31_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ctx.dev_id));
++                K31_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, ctx.dev_id));
++                K31_CUDA_CHECK(k31_prefill_wide::setup(major, minor));
++                ctx.wide_sm120 = major == 12;
++                K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_wide, 4 * sizeof(k31_prefill_wide::Wave), cudaHostAllocPortable));
++                K31_CUDA_CHECK(cudaMalloc(&ctx.d_wide, 4 * sizeof(k31_prefill_wide::Wave)));
++            }
+ 
+             K31_CUDA_CHECK(cudaMalloc(&ctx.d_in_q8, sizeof(OwnerInQ8Blob)));
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_in_rb_pinned, sizeof(OwnerInReadback), cudaHostAllocPortable));
+@@ -8668,6 +9048,18 @@
+             }
+             // Account for the unified K31_STAGING_SLOTS tail before sizing persistent cache slots!
+             free_b = (free_b > stage_b) ? (free_b - stage_b) : 0;
++            if (pf_slots_ > 0) {
++                int major = 0;
++                K31_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ctx.dev_id));
++                ctx.pf_slots = major == 12 ? pf_slots_sm120_ : pf_slots_;
++                ctx.pf_speed = major == 12 ? pf_speed_sm120_ : 1.0f;
++            }
++            const size_t pf_b = size_t(ctx.pf_slots) * K31_EXP_BYTES;
++            free_b = (free_b > pf_b) ? (free_b - pf_b) : 0;
++            if (pf_slots_ > 0) {
++                K31_CUDA_CHECK(cudaStreamCreateWithFlags(&ctx.pf_stream, cudaStreamNonBlocking));
++                for (auto& e : ctx.pf_ev) K31_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
++            }
+ 
+             size_t min_dev_res = 5200ULL;
+             if (g == draft_dev) {
+@@ -8822,7 +9214,7 @@
+                 GGML_ASSERT(arena_bytes <= full_budget_bytes);
+                 arena_bytes = full_budget_bytes;
+             }
+-            K31_CUDA_CHECK(cudaMalloc(&ctx.d_arena, arena_bytes));
++            K31_CUDA_CHECK(cudaMalloc(&ctx.d_arena, arena_bytes + size_t(ctx.pf_slots) * K31_EXP_BYTES));
+             if (slot_plan.on) {
+                 // Include offset storage and allocator rounding in the actual free-floor check.
+                 size_t remaining = 0, total = 0;

@@ -1,0 +1,26 @@
+--- a/src/models/kimi-k31.cpp
++++ b/src/models/kimi-k31.cpp
+@@ -811,6 +811,23 @@
+         ggml_build_forward_expand(gf, logits_seq);
+     }
+ 
++    // K31_STRATA_SHEXP_OVERLAP=1: send the router inputs to the host ahead of the shared experts, so the
++    // shared experts run on this card while the host routes and the other cards run routed experts.
++    static const bool shexp_overlap = []() {
++        const char * v = std::getenv("K31_STRATA_SHEXP_OVERLAP");
++        return v && std::atoi(v) == 1;
++    }();
++    if (shexp_overlap && use_strata_this_layer && layer.ffn_gate_shexp) {
++        auto & b = get_k31_strata_layer_args(layer.ffn_gate_exps->data, il + 1000, ubatch.prompt_phase);
++        b.abi_magic     = ubatch.prompt_phase ? K31_STRATA_ABI_MAGIC_V12_PROMPT : K31_STRATA_ABI_MAGIC_V10;
++        b.il            = il + 1000; // begin marker, read by the plugin
++        b.n_expert      = (int32_t) hparams.n_expert;
++        b.n_expert_used = (int32_t) hparams.n_expert_used();
++        ggml_tensor * begin = ggml_map_custom3(ctx0, routed_in, logits_seq, nullptr, strata.custom_op, 1, &b);
++        cb(begin, "ffn_moe_begin", il);
++        ggml_build_forward_expand(gf, begin);
++    }
++
+     // Explicitly expand shared expert BEFORE custom routed MoE op so ggml_backend_sched fuses shexp into the pre-MoE GPU subgraph!
+     ggml_tensor * sh_early = nullptr;
+     if (layer.ffn_gate_shexp) {

@@ -1,0 +1,56 @@
+--- a/ggml/src/ggml-cuda/k31_res_mix_stitch.cuh
++++ b/ggml/src/ggml-cuda/k31_res_mix_stitch.cuh
+@@ -7,6 +7,7 @@
+ 
+ #include "k31_res_mix_fused.cuh"
+ #include "k31_res_mix_plan.hpp"
++#include "k31_res_mix_split.cuh"
+ 
+ // Default-off ggml-cuda stitch for merged Kimi-K3.1 fused cross-layer residual attention
+ // (k31_res_mix_fused.cuh).
+@@ -15,6 +16,17 @@
+ // generic fusions untouched with zero scratch allocation and zero diagnostic output.
+ namespace k31_resmix {
+ 
++// K31_RES_MIX_SPLIT=1 spreads each call over many blocks (bit-identical). Default off.
++inline bool split_selected() {
++    static const bool on = [] {
++        const int v = enabled(getenv("K31_RES_MIX_SPLIT"));
++        if (v < 0) GGML_ABORT("K31_RES_MIX_SPLIT must be 0 or 1");
++        if (v == 1) GGML_LOG_INFO("[K31-RES-MIX-SPLIT] enabled=1\n");
++        return v == 1;
++    }();
++    return on;
++}
++
+ // Device-side status check keeps the error dependency inside CUDA graphs.
+ // A non-finite input or output traps the stream before any consumer reads out.
+ __global__ void check_result(const uint32_t * error, int width) {
+@@ -156,12 +168,17 @@
+         if (!error_buf.get()) {
+             return false;
+         }
++        const bool split = split_selected();
++        ggml_cuda_pool_alloc<float> scores(ctx.pool());
++        if (split && !scores.alloc(kMaxTokens * kScoreStride)) {
++            return false;
++        }
+         if (m.is_bf16) {
+             PlanBF16 p{};
+             if (!build_plan(m, error_buf.get(), p)) {
+                 return false;
+             }
+-            CUDA_CHECK(launch("1", p, ctx.stream()));
++            CUDA_CHECK(split ? launch_split(p, scores.get(), ctx.stream()) : launch("1", p, ctx.stream()));
+             check_result<<<1, 1, 0, ctx.stream()>>>(error_buf.get(), p.width);
+             CUDA_CHECK(cudaGetLastError());
+         } else {
+@@ -169,7 +186,7 @@
+             if (!build_plan(m, error_buf.get(), p)) {
+                 return false;
+             }
+-            CUDA_CHECK(launch("1", p, ctx.stream()));
++            CUDA_CHECK(split ? launch_split(p, scores.get(), ctx.stream()) : launch("1", p, ctx.stream()));
+             check_result<<<1, 1, 0, ctx.stream()>>>(error_buf.get(), p.width);
+             CUDA_CHECK(cudaGetLastError());
+         }

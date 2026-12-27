@@ -1,0 +1,127 @@
+--- a/k31_strata_backend.cu
++++ b/k31_strata_backend.cu
+@@ -20,6 +20,7 @@
+ #include "k31_hot_iq2_v2_stitch.hpp"
+ #include "k31_hot_iq2_imma_v3.cuh"
+ #include "k31_hot_iq2_imma_v4_sm86.cuh"
++#include "k31_prefill_wide.cuh"
+ #include "ggml.h"
+ #include "ggml-backend.h"
+ 
+@@ -2593,6 +2594,10 @@
+     DecodeMetaBlob*    h_meta_pinned = nullptr;
+     DecodeMetaBlob*    d_meta = nullptr;
+     PrefillWavePinned* h_pref_pinned = nullptr;      // Per-GPU pinned hot prefill metadata
++    // K31_STRATA_PREFILL_WIDE=1 only. Banks: 0 and 1 hot, 2 and 3 cold.
++    k31_prefill_wide::Wave* h_wide = nullptr;
++    k31_prefill_wide::Wave* d_wide = nullptr;
++    bool wide_sm120 = false;
+     PrefillWavePinned* h_pref_cold_pinned = nullptr; // Per-GPU 2-bank ping-pong cold prefill metadata
+ 
+     // v10 Pillar #2: Owner-GPU fast Q8_1 input quantize + logits readback + output staging
+@@ -6082,6 +6087,30 @@
+         }
+     }
+ 
++    // The packed wave shares the lifetime of the tile metadata it is built from:
++    // both are copied on `stream` before the event that frees the host bank.
++    void stage_wide(GpuWorkerCtx& ctx, int bank, const int* slots, const int* stripes, const int* tmap, const float* w,
++                    int nt, bool hot, cudaStream_t stream) {
++        auto offset = [&](int slot) -> uint64_t {
++            return hot && !ctx.slot_byte_offsets.empty() ? ctx.slot_byte_offsets[slot] : uint64_t(slot) * K31_EXP_BYTES;
++        };
++        if (!k31_prefill_wide::pack(slots, stripes, tmap, w, nt, offset, ctx.h_wide[bank])) {
++            fprintf(stderr, "[K31-Strata FATAL] wide prefill: tiles are not width-descending per expert\n");
++            std::abort();
++        }
++        K31_CUDA_CHECK(cudaMemcpyAsync(ctx.d_wide + bank, ctx.h_wide + bank, sizeof(k31_prefill_wide::Wave),
++                                       cudaMemcpyHostToDevice, stream));
++    }
++    void launch_wide(GpuWorkerCtx& ctx, int bank, const uint8_t* arena, int8_t* hq, float* hd,
++                     float beta, float linear, cudaStream_t stream) {
++        k31_prefill_wide::Args p{};
++        p.arena = arena; p.xq = ctx.d_xq; p.xd = ctx.d_xd; p.hq = hq; p.hd = hd;
++        p.out = ctx.d_out_fix ? nullptr : ctx.d_out_hot;
++        p.fixed = ctx.d_out_fix;
++        p.beta = beta; p.linear = linear;
++        K31_CUDA_CHECK(k31_prefill_wide::launch(p, ctx.h_wide[bank], ctx.d_wide + bank, ctx.wide_sm120, stream, [] {}));
++    }
++
+     void forward_prefill_grouped(const k31_strata_layer_args& args,
+                                  const float* routed_in, const float* logits, const float* bias,
+                                  int total_tok, float* dst_out,
+@@ -6606,9 +6635,13 @@
+                     if (lstate.matryoshka_12s) {
+                         K31_CUDA_CHECK(cudaMemcpyAsync(ctx.d_hot_pref_stripes, hp->stripes, (size_t)nt * sizeof(int), cudaMemcpyHostToDevice, ctx.hot_stream));
+                     }
++                    const bool wide = prefill_wide_ && lstate.matryoshka_12s && !use_mxfp4_down;
++                    if (wide) stage_wide(ctx, bank, hp->slots, hp->stripes, hp->tmap, hp->w, nt, true, ctx.hot_stream);
+                     if (prefill_overlap_) K31_CUDA_CHECK(cudaEventRecord(ctx.ev_hot_meta[bank], ctx.hot_stream));
+ 
+-                    if (lstate.matryoshka_12s) {
++                    if (wide) {
++                        launch_wide(ctx, bank, ctx.d_arena, ctx.d_hq_hot, ctx.d_hd_hot, args.situ_beta, args.situ_linear_beta, ctx.hot_stream);
++                    } else if (lstate.matryoshka_12s) {
+                         strata_fused_gate_up_situ_imma_kernel<4, false, true><<<dim3(K31_INTER / 16, nt), 128, 0, ctx.hot_stream>>>(
+                             ctx.d_arena, K31_EXP_BYTES, ctx.d_slots, ctx.d_tok_map, ctx.d_weights,
+                             nt, K31_INTER, K31_DIM, ctx.d_xq, ctx.d_xd,
+@@ -6798,6 +6831,9 @@
+                     }
+                     K31_CUDA_CHECK(cudaMemcpyAsync(d_tmap_ptr,   hp->tmap    + tile_base * 8, (size_t)nt * 8 * sizeof(int), cudaMemcpyHostToDevice, ctx.dma_stream));
+                     K31_CUDA_CHECK(cudaMemcpyAsync(d_w_ptr,      hp->w       + tile_base * 8, (size_t)nt * 8 * sizeof(float), cudaMemcpyHostToDevice, ctx.dma_stream));
++                    const bool wide = prefill_wide_ && lstate.matryoshka_12s && !use_mxfp4_down;
++                    if (wide) stage_wide(ctx, 2 + bank, hp->slots + tile_base, hp->stripes + tile_base, hp->tmap + tile_base * 8,
++                                         hp->w + tile_base * 8, nt, false, ctx.dma_stream);
+                     K31_CUDA_CHECK(cudaEventRecord(ctx.ev_pref_dma[bank], ctx.dma_stream));
+ 
+                     if (cold_waves[g] == 0) {
+@@ -6806,7 +6842,9 @@
+                     K31_CUDA_CHECK(cudaStreamWaitEvent(ctx.cold_stream, ctx.ev_pref_dma[bank], 0));
+ 
+                     // Dedicated ctx.d_gate_cold / ctx.d_hq_cold / ctx.d_hd_cold allows cold_stream IMMA to overlap hot_stream IMMA!
+-                    if (lstate.matryoshka_12s) {
++                    if (wide) {
++                        launch_wide(ctx, 2 + bank, ctx.d_raw_stage, ctx.d_hq_cold, ctx.d_hd_cold, args.situ_beta, args.situ_linear_beta, ctx.cold_stream);
++                    } else if (lstate.matryoshka_12s) {
+                         strata_fused_gate_up_situ_imma_kernel<4, false, true><<<dim3(K31_INTER / 16, nt), 128, 0, ctx.cold_stream>>>(
+                             ctx.d_raw_stage, K31_EXP_BYTES, d_slot_ptr, d_tmap_ptr, d_w_ptr,
+                             nt, K31_INTER, K31_DIM, ctx.d_xq, ctx.d_xd,
+@@ -7155,6 +7193,7 @@
+     bool auto_dma_ = false;
+     bool prefill_dma_ce_ = false;
+     bool prefill_overlap_ = false;
++    bool prefill_wide_ = false;
+     int auto_sm_max_stripes_ = 6;
+     bool coalesce_seams_ = false;
+     mutable std::array<bool, 8> ce_seam_rejected_{};
+@@ -8152,6 +8191,14 @@
+             prefill_overlap_ = prefill_dma_ce_ && std::strcmp(value, "1") == 0;
+             if (prefill_overlap_) fprintf(stderr, "[K31-Strata v12] Grouped prefill CE overlap enabled\n");
+         }
++        if (const char* value = std::getenv("K31_STRATA_PREFILL_WIDE")) {
++            if (std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0) {
++                fprintf(stderr, "[K31-Strata FATAL] K31_STRATA_PREFILL_WIDE must be 0 or 1\n");
++                std::abort();
++            }
++            prefill_wide_ = std::strcmp(value, "1") == 0;
++            if (prefill_wide_) fprintf(stderr, "[K31-Strata v12] Grouped prefill wide kernels enabled\n");
++        }
+         std::memset(cache_gpu_,         -1, sizeof(cache_gpu_));
+         std::memset(cache_slot_,        -1, sizeof(cache_slot_));
+         std::memset(crf_,                0, sizeof(crf_));
+@@ -8597,6 +8644,15 @@
+             }
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_pref_pinned, (prefill_overlap_ ? 2 : 1) * sizeof(PrefillWavePinned), cudaHostAllocPortable));
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_pref_cold_pinned, sizeof(PrefillWavePinned), cudaHostAllocPortable));
++            if (prefill_wide_) {
++                int major = 0, minor = 0;
++                K31_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ctx.dev_id));
++                K31_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, ctx.dev_id));
++                K31_CUDA_CHECK(k31_prefill_wide::setup(major, minor));
++                ctx.wide_sm120 = major == 12;
++                K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_wide, 4 * sizeof(k31_prefill_wide::Wave), cudaHostAllocPortable));
++                K31_CUDA_CHECK(cudaMalloc(&ctx.d_wide, 4 * sizeof(k31_prefill_wide::Wave)));
++            }
+ 
+             K31_CUDA_CHECK(cudaMalloc(&ctx.d_in_q8, sizeof(OwnerInQ8Blob)));
+             K31_CUDA_CHECK(cudaHostAlloc(&ctx.h_in_rb_pinned, sizeof(OwnerInReadback), cudaHostAllocPortable));

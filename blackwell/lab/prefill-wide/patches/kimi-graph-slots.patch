@@ -1,0 +1,145 @@
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -14,6 +14,10 @@
+ #include "llama-sampler.h"
+ #include "llama.h"
+ 
++#include <array>
++#include <map>
++#include <mutex>
++#include <unordered_map>
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+@@ -23,6 +27,66 @@
+ #include <string>
+ #include <unordered_map>
+ 
++// K31_GRAPH_SLOTS=1 (default off): small batches (1 to 8 tokens) keep one built and allocated graph per shape, so a change of the draft
++// length no longer rebuilds the graph. Every slot is a child scheduler that shares the compute buffers of the main one. The active
++// slot is swapped into the members of the context, so all other code sees one scheduler as before. Slot 0 is the main scheduler.
++namespace {
++struct k31_graph_slot {
++    ggml_backend_sched_ptr sched;
++    std::array<llm_graph_result_ptr, 2> prev;
++    llm_graph_result * active = nullptr;
++};
++struct k31_graph_slots {
++    std::map<int, k31_graph_slot> parked;
++    int cur = 0;
++};
++bool k31_graph_slots_on() {
++    static const bool on = [] { const char * v = getenv("K31_GRAPH_SLOTS"); return v && strcmp(v, "1") == 0; }();
++    return on;
++}
++std::unordered_map<const llama_context *, k31_graph_slots> k31_slots; // contexts of one process are driven by one thread
++std::mutex k31_slots_mutex;
++k31_graph_slots & k31_slots_of(const llama_context * ctx) {
++    std::lock_guard<std::mutex> lock(k31_slots_mutex);
++    return k31_slots[ctx];
++}
++// make(slot) fills a new slot
++template <typename F>
++void k31_slot_select(const llama_context * ctx, int idx, ggml_backend_sched_ptr & sched, std::array<llm_graph_result_ptr, 2> & prev,
++        llm_graph_result * & active, F make) {
++    auto & st = k31_slots_of(ctx);
++    if (st.cur == idx) {
++        return;
++    }
++    ggml_backend_sched_synchronize(sched.get()); // host inputs share memory between slots
++    if (st.parked.find(idx) == st.parked.end()) {
++        k31_graph_slot next;
++        make(next);
++        st.parked.emplace(idx, std::move(next));
++    }
++    k31_graph_slot next = std::move(st.parked[idx]);
++    st.parked.erase(idx);
++    st.parked[st.cur] = k31_graph_slot{ std::move(sched), std::move(prev), active };
++    sched  = std::move(next.sched);
++    prev   = std::move(next.prev);
++    active = next.active;
++    st.cur = idx;
++}
++// back to the main scheduler, all other slots are dropped
++void k31_slots_drop(const llama_context * ctx, ggml_backend_sched_ptr & sched, std::array<llm_graph_result_ptr, 2> & prev,
++        llm_graph_result * & active) {
++    if (!k31_graph_slots_on()) {
++        return;
++    }
++    k31_slot_select(ctx, 0, sched, prev, active, [](k31_graph_slot &) { GGML_ABORT("the main graph slot is missing"); });
++    auto & st = k31_slots_of(ctx);
++    if (!st.parked.empty()) {
++        ggml_backend_sched_synchronize(sched.get());
++        st.parked.clear();
++    }
++}
++}
++
+ //
+ // llama_context
+ //
+@@ -658,6 +722,14 @@
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
++    if (k31_graph_slots_on()) {
++        if (sched) {
++            k31_slots_drop(this, sched, gf_res_prev, gf_res_prev_active);
++        }
++        std::lock_guard<std::mutex> lock(k31_slots_mutex);
++        k31_slots.erase(this);
++    }
++
+     // the children allocate their graphs in the compute buffers of this context, they must be freed first
+     GGML_ASSERT(ctx_children.empty());
+ 
+@@ -896,6 +968,10 @@
+ 
+     const int64_t t_start_us = ggml_time_us();
+ 
++    if (sched) {
++        k31_slots_drop(this, sched, gf_res_prev, gf_res_prev_active);
++    }
++
+     const uint32_t n_seqs = cparams.n_seq_max;
+     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+ 
+@@ -1153,6 +1229,8 @@
+                 }
+         }
+ 
++        k31_slots_drop(this, sched, gf_res_prev, gf_res_prev_active);
++
+         // reset the previous graph results to make sure that they won't be reused
+         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+         for (auto & res : gf_res_prev) {
+@@ -1919,6 +1997,20 @@
+         return nullptr;
+     }
+ 
++    if (k31_graph_slots_on()) {
++        const int idx = ubatch.n_tokens > 8 ? 0 :
++            1 + int(ubatch.n_tokens - 1) + 8 * int(gtype == LLM_GRAPH_TYPE_ENCODER) + 16 * int(n_outputs > 0);
++        k31_slot_select(this, idx, sched, gf_res_prev, gf_res_prev_active, [this](k31_graph_slot & slot) {
++            slot.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                    sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
++            ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
++            ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
++            for (auto & prev : slot.prev) {
++                prev = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
++            }
++        });
++    }
++
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+@@ -3092,6 +3184,8 @@
+         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+     }
+ 
++    k31_slots_drop(this, sched, gf_res_prev, gf_res_prev_active);
++
+     ggml_backend_sched_reset(sched.get());
+ 
+     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results

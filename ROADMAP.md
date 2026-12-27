@@ -6,6 +6,8 @@ This page explains **why reading is slower than writing** in plain English, trac
 
 ---
 
+> **Update, v0.16-blackwell:** 4,096-token prompts now read at 716–727 tok/s. See [what changed](blackwell/docs/blackwell-v0.16.md). The text below describes v0.15.
+
 ## The Plain-English Bottleneck
 
 Imagine your 4 GPUs as **4 chefs** in a kitchen, and the 616 experts in `Kimi-K3.1-Pro-616E-IQ2_XXS-M12S` as **616 giant cookbooks**. About **108–127** favorite cookbooks sit right on the kitchen counter (VRAM); the remaining **~490–508** (`~392–406 GiB`) sit in the pantry down the hall (pinned RAM).
