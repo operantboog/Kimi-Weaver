@@ -1,0 +1,54 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -169,6 +169,11 @@
+ static const char * k31_prefix_fingerprint() {
+     const char * value = std::getenv("K31_STRATA_PREFILL_FINGERPRINT");
+     return value && std::strlen(value) == 64 ? value : nullptr;
++}
++
++static const char * k31_anchor_fingerprint() {
++    const char * value = std::getenv("K31_STRATA_ANCHOR_FINGERPRINT");
++    return value && std::strlen(value) == 64 ? value : k31_prefix_fingerprint();
+ }
+ 
+ struct server_slot; // forward declaration
+@@ -3284,7 +3289,7 @@
+                     }
+ 
+                     size_t nwrite_policy = 0;
+-                    if (const char * fingerprint = k31_prefix_fingerprint()) {
++                    if (const char * fingerprint = k31_anchor_fingerprint()) {
+                         k31_prefix_footer footer = {};
+                         std::memcpy(footer.fingerprint, fingerprint, sizeof(footer.fingerprint));
+                         footer.prompt_tokens = slot->prompt.k31_prompt_prefix;
+@@ -3380,16 +3385,24 @@
+                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                     size_t nread_policy = 0;
+-                    if (const char * fingerprint = k31_prefix_fingerprint()) {
++                    if (const char * fingerprint = k31_anchor_fingerprint()) {
+                         k31_prefix_footer footer = {};
+                         std::ifstream in(filepath, std::ios::binary);
+                         in.seekg(nread + nread_ckpt + nread_dft);
+-                        if (in.read(reinterpret_cast<char *>(&footer), sizeof(footer)) &&
+-                            std::memcmp(footer.fingerprint, fingerprint, sizeof(footer.fingerprint)) == 0 &&
+-                            footer.prompt_tokens >= 0 && footer.prompt_tokens <= slot->prompt.n_tokens()) {
++                        if (!in.read(reinterpret_cast<char *>(&footer), sizeof(footer)) ||
++                            std::memcmp(footer.fingerprint, fingerprint, sizeof(footer.fingerprint)) != 0 ||
++                            footer.prompt_tokens < 0 || footer.prompt_tokens > slot->prompt.n_tokens()) {
++                            slot->prompt_clear();
++                            if (ctx_dft != nullptr) {
++                                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot->id, -1, -1);
++                            }
++                            send_error(task, "Slot snapshot does not match the anchor namespace", ERROR_TYPE_INVALID_REQUEST);
++                            break;
++                        }
++                        if (k31_prefix_fingerprint()) {
+                             slot->prompt.k31_prompt_prefix = footer.prompt_tokens;
+-                            nread_policy = sizeof(footer);
+                         }
++                        nread_policy = sizeof(footer);
+                     }
+ 
+                     const int64_t t_end = ggml_time_us();

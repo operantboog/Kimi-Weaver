@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-llama="${LLAMA_SRC:-/var/tmp/wp6-s1-strata/llama-revision}"
+llama="${LLAMA_SRC:-}"
+if [[ -z "$llama" || ! -d "$llama/ggml/include" ]]; then
+    echo "[FATAL] Set LLAMA_SRC to a built patched llama.cpp tree (or run ./scripts/build-from-source.sh --target ampere)." >&2
+    exit 2
+fi
+csrc="${K31_CSRC_DIR:-}"
+if [[ -z "$csrc" ]]; then
+    if [[ -f "$here/candidate/k31_strata_backend.cu" ]]; then
+        csrc="$here/candidate"
+    else
+        csrc="$here/../csrc"
+    fi
+fi
+cpu_march="${K31_CPU_MARCH:-znver3}"
+cxx_flags="-fPIC -O3 -march=${cpu_march} -pthread"
+if [[ "${cpu_march}" == "znver3" ]]; then
+    cxx_flags="-fPIC -O3 -march=znver3 -mavx2 -mfma -mf16c -mbmi2 -pthread"
+fi
 export CUDA_VISIBLE_DEVICES=""
 /usr/bin/time -o "$here/compile-seconds.txt" -f '%e' \
 nvcc -O3 -shared -std=c++17 -arch=sm_86 -Xptxas -v \
-    -Xcompiler "-fPIC -O3 -march=znver3 -mavx2 -mfma -mf16c -mbmi2 -pthread" \
-    -I"$llama/ggml/include" -I"$llama/ggml/src" -I"$here/candidate" \
-    "$here/candidate/k31_strata_backend.cu" -L"$llama/build/bin" \
+    -Xcompiler "${cxx_flags}" \
+    -I"$llama/ggml/include" -I"$llama/ggml/src" -I"$csrc" \
+    "$csrc/k31_strata_backend.cu" -L"$llama/build/bin" \
     -Xlinker -rpath,"$llama/build/bin" \
     -o "$here/libk31_strata_direct.so" -lggml-base -lcublas -lcudart -ldl -lpthread \
     > "$here/ptxas.log" 2>&1

@@ -646,7 +646,7 @@ struct Wire {
 static constexpr int    K31_DIM           = 3584;
 static constexpr int    K31_INTER         = 3072;
 static constexpr int    K31_MAX_LAYERS    = 96;
-static constexpr int    K31_MAX_EXPS      = 640;
+static constexpr int    K31_MAX_EXPS      = 1024;
 static constexpr int    K31_MAX_TOK       = 8;     // MMA m16n8k32 N-tile width (supports up to 8 verify tokens!)
 static constexpr int    K31_STAGING_SLOTS = 32;    // Cold-miss / prefill raw staging slots per GPU
 static constexpr int    K31_MAX_BATCH_EXP = 256;   // Max expert dispatches per GPU launch
@@ -3024,7 +3024,7 @@ public:
     using DirectStore = k31_chimera::HugeColdStore;
     struct DirectLayer {
         std::array<DirectStore::Source, 3> slab;
-        std::array<uint8_t, 616> widths{};
+        std::vector<uint8_t> widths;
         unsigned resident_width(unsigned expert) const { return widths.at(expert); }
     };
 
@@ -3037,17 +3037,21 @@ public:
         return direct_store_index() && env_int("K31_STRATA_DIRECT_FULL_SEEDS", 0, 0, 1) != 0;
     }
 
-    std::vector<DirectLayer> direct_store_sources(const char* index, size_t mutable_per_layer) {
+    std::vector<DirectLayer> direct_store_sources(const char* index, int n_experts, size_t mutable_per_layer) {
         std::ifstream input(index);
         if (!input) throw std::runtime_error("open Strata direct source index");
+        if (n_experts <= 0 || n_experts > K31_MAX_EXPS)
+            throw std::runtime_error("Strata direct source expert count out of range");
         std::vector<DirectLayer> result(K31_MOE_LAYERS);
+        for (auto& layer : result) layer.widths.assign(size_t(n_experts), 0);
+        const size_t expected_slab_bytes = size_t(n_experts) * K31_GATE_BYTES;
         size_t records = 0;
         for (int il = 0, slab = 0; input >> il >> slab;) {
             if (il < 1 || il > K31_MOE_LAYERS || slab < 0 || slab >= 3)
                 throw std::runtime_error("Strata direct source index coordinate");
             auto& source = result[il - 1].slab[slab];
             if (!source.path.empty() || !(input >> source.offset >> source.bytes >> std::quoted(source.path)) ||
-                source.path.empty() || source.bytes != 616 * K31_GATE_BYTES)
+                source.path.empty() || source.bytes != expected_slab_bytes)
                 throw std::runtime_error("Malformed Strata direct source index record");
             ++records;
         }
@@ -3056,19 +3060,24 @@ public:
 
         for (int il = 1; il <= K31_MOE_LAYERS; ++il) {
             auto& widths = result[il - 1].widths;
-            if (mul1_active(il, 616) || late_active(il, 616)) {
+            if (mul1_active(il, n_experts) || late_active(il, n_experts)) {
                 // DirectStore omits width-12 entries. No IQ2 access or promotion
                 // is possible here, since the entire layer dispatches from a separate bank.
-                widths.fill(12);
+                std::fill(widths.begin(), widths.end(), uint8_t(12));
+                continue;
+            }
+            if (!mixed_arena_) {
+                // Uniform full-width arena (including unpruned 896E non-Matryoshka models):
+                // all VRAM slots are evictable, so every expert keeps host backing in DirectStore.
                 continue;
             }
             std::vector<int> full_seeds;
             for (int g = 0; g < n_gpus_; ++g) {
                 const auto& ctx = gpus_[g];
                 for (int slot = ctx.layer_beg[il]; slot < ctx.layer_end[il]; ++slot) {
-                    if (ctx.slot_width(slot) == 12) {
+                    if (ctx.slot_width(slot) == 12 && slot < int(ctx.slot_seeds.size())) {
                         const int expert = ctx.slot_seeds[slot];
-                        if (expert < 0 || expert >= 616 || widths[expert])
+                        if (expert < 0 || expert >= n_experts || widths[expert])
                             throw std::runtime_error("Strata direct full-width seed");
                         widths[expert] = 12;
                         full_seeds.push_back(expert);
@@ -3138,11 +3147,12 @@ public:
 
     void ensure_direct_store(const char* index, int il, const k31_strata_layer_args& args,
                              const std::vector<HostMapping>& mappings) {
+        const int E = args.n_expert;
         size_t mutable_per_layer = 0;
         if (!direct_cold_store_) {
             if (direct_full_seed_plan())
                 mutable_per_layer = env_int("K31_STRATA_DIRECT_MUTABLE_FULL_PER_LAYER", 1, 1, 64);
-            direct_sources_ = direct_store_sources(index, mutable_per_layer);
+            direct_sources_ = direct_store_sources(index, E, mutable_per_layer);
         }
         const auto& layer = direct_sources_.at(il - 1);
         check_direct_source(layer.slab[0], args.gate_exps->data, mappings);
@@ -3151,7 +3161,7 @@ public:
         if (direct_cold_store_) return;
 
         check_direct_vram(false);
-        auto layout = DirectStore::make_layout(direct_sources_);
+        auto layout = DirectStore::make_layout(direct_sources_, {K31_MOE_LAYERS, unsigned(E), K31_GATE_BYTES});
         const size_t bytes = layout.mapping_bytes;
         // Preserve uncapped legacy non-K1 loads, but never admit an expanded plan without a cap.
         const bool capped = fable_k1_ || mutable_per_layer > 4;
@@ -3160,13 +3170,13 @@ public:
             throw std::runtime_error("Strata direct store payload of " + std::to_string(layout.payload_bytes) +
                                      " bytes exceeds the cap of " +
                                      std::to_string(payload_cap) + " bytes");
-        const size_t replaced = (mul1_ ? size_t(mul1_->config.end) * 616 : 0) +
-            (late_ ? size_t(93-late_->bank.header().first) * 616 : 0);
-        const size_t frozen = size_t(K31_MOE_LAYERS) * 616 - replaced - layout.payload_bytes / K31_EXP_BYTES;
-        fprintf(stderr, "[K31-Strata DIRECT PLAN] full_seed_plan=%d frozen_full=%zu packed_bytes=%zu available_bytes=%zu\n",
-                int(direct_full_seed_plan()), frozen, bytes, k31_host_budget::read().available);
+        const size_t replaced = (mul1_ ? size_t(mul1_->config.end) * size_t(E) : 0) +
+            (late_ ? size_t(93-late_->bank.header().first) * size_t(E) : 0);
+        const size_t frozen = size_t(K31_MOE_LAYERS) * size_t(E) - replaced - layout.payload_bytes / K31_EXP_BYTES;
+        fprintf(stderr, "[K31-Strata DIRECT PLAN] experts=%d full_seed_plan=%d frozen_full=%zu packed_bytes=%zu available_bytes=%zu\n",
+                E, int(direct_full_seed_plan()), frozen, bytes, k31_host_budget::read().available);
         auto options = DirectStore::default_options();
-        options.manifest = "/var/tmp/k31-coldstore/strata616.cold.json";
+        options.manifest = "/var/tmp/k31-coldstore/strata" + std::to_string(E) + ".cold.json";
         // Every memory limit this load runs under, in one line and from the built library, so that
         // a run log states its own limits. A payload cap of 0 means that no cap applies.
         if (mul1_) {
@@ -3923,8 +3933,9 @@ public:
             std::abort();
         }
         if (direct) {
-            if (!is_matry12 || !mixed_arena_ || E != 616 || n_gpus_ != 4 || il < 1 || il > K31_MOE_LAYERS)
-                throw std::runtime_error("Strata direct cold store requires four GPUs and the mixed Matryoshka arena");
+            const bool layout_ok = (is_matry12 && mixed_arena_) || (!is_matry12 && !mixed_arena_);
+            if (!layout_ok || E <= 0 || E > K31_MAX_EXPS || n_gpus_ < 1 || il < 1 || il > K31_MOE_LAYERS)
+                throw std::runtime_error("Strata direct cold store requires either Matryoshka-12S with mixed arena or full-width non-Matryoshka IQ2_XXS with K31_STRATA_MIXED_ARENA=0");
             ensure_direct_store(direct, il, args, mappings);
         }
         const bool patched = mqr_ && mqr_->active(il);
@@ -4489,7 +4500,7 @@ public:
                 size_t peer = 0;
                 if (!(row >> demand.expert >> demand.rank >> resident_rank >> resident_width >>
                       demand.stripes >> demand.host >> demand.local >> peer) ||
-                    demand.expert < 0 || demand.expert >= 616 || demand.rank < -1 ||
+                    demand.expert < 0 || demand.expert >= K31_MAX_EXPS || demand.rank < -1 ||
                     demand.rank >= n_gpus_ || demand.stripes < 1 || demand.stripes > 12 ||
                     demand.host + demand.local > 12 * K31_STRIPE_BYTES || peer) fail();
                 pending_block = block;

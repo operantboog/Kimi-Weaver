@@ -34,6 +34,13 @@ Every switch is off when unset.
 
 ## Build
 
+From the repository root, the end-to-end builder applies `base-patches/0001..0009`, the `v0.15` + `v0.16` `llama.cpp` and engine patches, builds `llama-server`, and compiles `libk31_strata_direct.so` with zero register spills verified:
+
+```bash
+./scripts/build-from-source.sh --target blackwell
+```
+
+Manual patch order (automated by the script above):
 1. Engine: start from `csrc/`, then apply, in order, `kimi-cold-bw-scale-gpu3`, `kimi-enq-fusion`, `kimi-prefill-overlap`, `kimi-prefill-chunked-ar` (these four are v0.15),
    `kimi-dense-blackwell-engine` and `kimi-prefill-seen-table`. `kimi-dense-blackwell-engine` already contains `kimi-prefill-wide`; do not apply both.
 2. llama.cpp: on the v0.15 tree, apply `kimi-res-mix-split` (copy `csrc/k31_res_mix_split.cuh` into `ggml/src/ggml-cuda`) and `kimi-shexp-overlap`.

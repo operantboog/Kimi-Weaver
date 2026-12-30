@@ -1,0 +1,973 @@
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index c454f6b..dab2c30 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -153,7 +153,7 @@ if (BUILD_SHARED_LIBS)
+ endif()
+ 
+ target_link_libraries(${TARGET} PUBLIC  llama-common-base)
+-target_link_libraries(${TARGET} PRIVATE cpp-httplib)
++target_link_libraries(${TARGET} PRIVATE cpp-httplib ${CMAKE_DL_LIBS})
+ 
+ if (LLAMA_LLGUIDANCE)
+     include(ExternalProject)
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 9a42197..dbe999c 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -14,6 +14,14 @@
+ #include <cstdlib>
+ #include <fstream>
+ 
++static thread_local const llama_vocab * k31_target_vocab = nullptr;
++
++const llama_vocab * k31_sampler_target_vocab();
++
++const llama_vocab * k31_sampler_target_vocab() {
++    return k31_target_vocab;
++}
++
+ static std::atomic<int>      g_k31_prompt_in_think_hint{0};
+ static std::atomic<int>      g_k31_prompt_xml_think_hint{0};
+ static std::atomic<int>      g_k31_sampler_in_think{0};
+@@ -1481,6 +1489,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+ }
+ 
+ bool common_sampler_k31_in_think(const struct common_sampler * gsmpl) {
++    k31_target_vocab = gsmpl ? gsmpl->k31_vocab : nullptr;
+     return gsmpl && gsmpl->k31_think.in_think;
+ }
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 485e220..3cdeecf 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -11,6 +11,8 @@
+ #include "sampling.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <atomic>
+ #include <cassert>
+ #include <cmath>
+ #include <cstring>
+@@ -19,6 +21,14 @@
+ #include <map>
+ #include <random>
+ #include <cinttypes>
++#include <string_view>
++
++#ifdef __linux__
++#include <dlfcn.h>
++#include <sys/random.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ 
+ #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+ #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -214,7 +224,7 @@ struct common_speculative_impl {
+ 
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+-    virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
++    virtual bool set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) { return false; }
+ };
+ 
+ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -960,23 +970,27 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         return true;
+     }
+ 
+-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
++    bool set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+         if (!need_boundary_stash()) {
+-            return;
++            return false;
+         }
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+-            return;
++            return false;
+         }
+         if (data.size() != sizeof(llama_pos) + (size_t) n_embd_dec * sizeof(float)) {
+-            return;
++            return false;
+         }
+ 
+         llama_pos pos = -1;
+         std::memcpy(&pos, data.data(), sizeof(llama_pos));
+ 
++        if (pos < 0) {
++            return false;
++        }
+         pending_pos_last[seq_id] = pos;
+         pending_g_last[seq_id].resize(n_embd_dec);
+         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
++        return true;
+     }
+ };
+ 
+@@ -1410,7 +1424,7 @@ struct k31_draft_policy {
+         moe_cost(env_float("LLAMA_DSPARK_MOE_COST_RATIO", 0.085f)),
+         adapt(default_adapt),
+         think_max_k(k31_even_draft(int(env_float("LLAMA_DSPARK_THINK_MAX_K", 2)))),
+-        skip_ngram_think(env_float("LLAMA_NGRAM_SKIP_THINK", 1) != 0),
++        skip_ngram_think(ngram_mode(env_float("LLAMA_NGRAM_SKIP_THINK", 1))),
+         answer_max_k(answer_value(env_float("LLAMA_DSPARK_ANSWER_MAX_K", 6), 6)) {
+         if (FILE * file = std::fopen("/dev/shm/k31_dspark_knobs", "r")) {
+             int think = think_max_k;
+@@ -1422,6 +1436,11 @@ struct k31_draft_policy {
+             if (n >= 8) answer_max_k = answer_value(answer, answer_max_k);
+             std::fclose(file);
+         }
++        if (env_float("LLAMA_DSPARK_ONLINE_CAL", 0) == 1.0f) adapt = 2;
++    }
++
++    static int ngram_mode(float n) {
++        return n == 2 ? 2 : int(n != 0);
+     }
+ 
+     static float env_float(const char * name, float fallback) {
+@@ -1448,6 +1467,185 @@ struct k31_draft_policy {
+ };
+ 
+ 
++struct k31_prefix_prediction {
++    int rows = 0;
++    int phase = 0; // 0 = answer, 1 = think
++    std::array<uint8_t, 8> decile{};
++    std::array<float, 8> cum_prob{};
++    std::array<float, 8> step_prob{};
++};
++
++static k31_prefix_prediction k31_raw_prefix(const float * slot_prob, int rows) {
++    k31_prefix_prediction pred;
++    if (!slot_prob || rows < 1 || size_t(rows) > pred.cum_prob.size()) {
++        return pred;
++    }
++
++    float survival = 1.0f;
++    for (int pos = 0; pos < rows; ++pos) {
++        const float p = slot_prob[pos];
++        if (!(p >= 0.0f && p <= 1.001f)) {
++            return {};
++        }
++        pred.step_prob[pos] = std::min(p, 1.0f);
++        survival *= pred.step_prob[pos];
++        pred.cum_prob[pos] = survival;
++        pred.decile[pos] = std::min(9, int(survival * 10.0f));
++    }
++    pred.rows = rows;
++    return pred;
++}
++
++struct k31_prefix_calibrator {
++    uint64_t pos_try[2][8][10] = {};
++    uint64_t pos_acc[2][8][10] = {};
++
++    k31_prefix_prediction predict(const float * slot_prob, int rows, int phase) const {
++        auto pred = k31_raw_prefix(slot_prob, rows);
++        pred.phase = phase;
++        float survival = 1.0f;
++        for (int pos = 0; pos < pred.rows; ++pos) {
++            const int d = pred.decile[pos];
++            const uint64_t tried = pos_try[phase][pos][d];
++            // Back off to the head until this bin has labels, then apply Laplace smoothing.
++            const float calibrated = tried
++                ? float((double(pos_acc[phase][pos][d]) + 1) / (double(tried) + 2))
++                : pred.cum_prob[pos];
++            const float next = std::min(survival, calibrated);
++            pred.cum_prob[pos] = next;
++            pred.step_prob[pos] = survival > 0.0f ? next / survival : 0.0f;
++            survival = next;
++        }
++        return pred;
++    }
++
++    static int choose(const k31_prefix_prediction & pred, int minimum, float moe_cost) {
++        int best = 0;
++        double commits = 1.0, best_rate = 1.0;
++        const double cost = std::isfinite(moe_cost) ? std::max(moe_cost, 0.0f) : 0.085;
++        for (int k = 1; k <= pred.rows; ++k) {
++            commits += pred.cum_prob[k - 1];
++            if (k < minimum || k % 2 != 0 || k > 6) {
++                continue;
++            }
++            const double rate = commits / (1.0 + k * cost);
++            if (rate > best_rate) {
++                best = k;
++                best_rate = rate;
++            }
++        }
++        return best;
++    }
++
++    void observe(const k31_prefix_prediction & pred, size_t tried, size_t accepted) {
++        for (size_t pos = 0; pos < tried; ++pos) {
++            const int d = pred.decile[pos];
++            ++pos_try[pred.phase][pos][d];
++            pos_acc[pred.phase][pos][d] += pos < accepted;
++        }
++    }
++};
++
++struct k31_cal_probe_state {
++    uint64_t eligible_zero = 0;
++    uint64_t eligible_two = 0;
++    uint64_t probes_k2 = 0;
++    uint64_t probes_k4 = 0;
++    uint64_t probe_accepts = 0;
++    uint64_t probe_elapsed_us = 0;
++
++    // The prediction's row count already accounts for phase, context and n_predict.
++    int explore(int selected, int maximum, int minimum) {
++        if (selected == 0 && minimum <= 2 && maximum >= 2 && ++eligible_zero % 64 == 0) {
++            return 2;
++        }
++        if (selected == 2 && maximum >= 4 && ++eligible_two % 128 == 0) {
++            return 4;
++        }
++        return selected;
++    }
++
++    void observe(int probe, size_t accepted, int64_t elapsed_us) {
++        probes_k2 += probe == 2;
++        probes_k4 += probe == 4;
++        probe_accepts += accepted > 0;
++        probe_elapsed_us += elapsed_us;
++    }
++};
++
++struct k31_dspark_proposal {
++    k31_prefix_prediction prediction;
++    bool calibrated = false;
++    int probe = 0;
++
++    int select_online(const k31_draft_policy & policy, const k31_prefix_calibrator & table, k31_cal_probe_state & probes,
++            const float * slot_prob, int maximum, int minimum, int phase) {
++        if (policy.adapt != 2) {
++            return -1;
++        }
++        prediction = table.predict(slot_prob, maximum, phase);
++        if (prediction.rows == 0) {
++            return -1;
++        }
++
++        calibrated = true;
++        const int selected = k31_prefix_calibrator::choose(prediction, minimum, policy.moe_cost);
++        const int explored = k31_is_loop_alarm_active() ? selected : probes.explore(selected, maximum, minimum);
++        probe = explored != selected ? explored : 0;
++        return explored;
++    }
++
++    void capture_raw(bool enabled, const float * slot_prob, int drafted) {
++        if (!calibrated && enabled && drafted > 0) {
++            prediction = k31_raw_prefix(slot_prob, drafted);
++        }
++    }
++};
++
++struct k31_prefix_observation {
++    const llama_tokens * draft = nullptr;
++    size_t size = 0;
++    k31_dspark_proposal proposal;
++    k31_prefix_calibrator * table = nullptr;
++    k31_cal_probe_state * probes = nullptr;
++    int64_t probe_start_us = 0;
++
++    void observe(size_t accepted) {
++        if (table && accepted <= size) {
++            table->observe(proposal.prediction, size, accepted);
++            if (probes && size == size_t(proposal.probe)) {
++                probes->observe(proposal.probe, accepted, ggml_time_us() - probe_start_us);
++            }
++        }
++        *this = {};
++    }
++};
++
++#ifdef __linux__
++// In-process ABI mirrored in k31_strata_backend.h.
++struct k31_draft_conf_packet {
++    uint64_t process_nonce;
++    uint64_t verify_gen;
++    uint32_t owner_tid;
++    int32_t slot_id;
++    int32_t n_rows;
++    uint32_t flags;
++    float cum_prob[8];
++    float step_prob[8];
++};
++static_assert(sizeof(k31_draft_conf_packet) == 96);
++
++static k31_draft_conf_packet k31_make_draft_conf(
++        const k31_prefix_prediction & pred, size_t drafted, uint64_t nonce, uint64_t gen, uint32_t tid, int32_t slot_id) {
++    k31_draft_conf_packet pkt = {nonce, gen, tid, slot_id, int32_t(drafted + 1), 0, {1.0f}, {1.0f}};
++    std::copy_n(pred.cum_prob.data(), drafted, pkt.cum_prob + 1);
++    std::copy_n(pred.step_prob.data(), drafted, pkt.step_prob + 1);
++    return pkt;
++}
++#endif
++
++extern const llama_vocab * k31_sampler_target_vocab();
++
+ // v11 + WP4-S4: Phase-Aware (<think> k<=2 vs. response k<=6) Online Controller + Two-Stage LoopGuard for DSpark
+ struct k31_phase_adapt_ctrl {
+     struct seq_state {
+@@ -1823,6 +2021,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+     bool sample_from_anchor = true;
+     bool has_conf_head      = true;
+     k31_phase_adapt_ctrl phase_ctrl;
++    k31_prefix_calibrator online_calibrator;
++    std::vector<std::array<k31_cal_probe_state, 2>> probe_states;
++    std::vector<k31_dspark_proposal> proposals;
+ 
+     // the Markov head reads the context state of the last committed token (Inkling2 f_rnn)
+     // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
+@@ -1875,6 +2076,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+             draw_seed.assign(n_seq, -1);
+         }
+         phase_ctrl.init_seqs(n_seq);
++        probe_states.resize(n_seq);
++        proposals.resize(n_seq);
+ 
+         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
+                 sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
+@@ -1939,6 +2142,8 @@ public:
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+         const k31_draft_policy policy(params.p_min, k31_phase_adapt_ctrl::env_default_enabled());
++        const bool legacy_draft_conf = k31_draft_policy::env_float("K31_STRATA_DRAFT_CONF", 0) == 1.0f;
++        std::fill(proposals.begin(), proposals.end(), k31_dspark_proposal{});
+ 
+         batch.clear();
+ 
+@@ -2062,20 +2267,38 @@ public:
+             const auto clamp_even_bucket = [](size_t n) { return size_t(k31_even_draft(int(n))); };
+             const size_t n_avail_slots = size_t(n_block_tokens - i_draft_beg);
+             const size_t max_even_k = clamp_even_bucket(n_avail_slots);
++            auto & proposal = proposals[seq_id];
++            const int phase = policy.in_think(seq_id, dp);
++            const auto choose_k = [&](const float * slot_prob, float zero_floor, const float * legacy_prob) -> size_t {
++                const int selected = proposal.select_online(policy, online_calibrator, probe_states[seq_id][phase],
++                        slot_prob, int(max_even_k), params.n_min, phase);
++                return selected >= 0 ? size_t(selected)
++                    : phase_ctrl.choose_even_k(seq_id, max_even_k, legacy_prob, n_avail_slots, zero_floor);
++            };
++            const auto finish_proposal = [&](const float * slot_prob) {
++                proposal.capture_raw(legacy_draft_conf, slot_prob, int(result.size()));
++                phase_ctrl.record_draft_tokens(seq_id, result);
++            };
+ 
+             if (sampled[seq_id]) {
+                 // the tokens the graph drew, and the distribution q each one was drawn from
+                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                 size_t target_k = max_even_k;
+-                if (use_phase_ctrl && max_even_k >= 2) {
+-                    float slot_p[6] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
++                float slot_p[6];
++                float slot_policy[6];
++                const bool read_conf = (use_phase_ctrl || legacy_draft_conf) && max_even_k >= 2;
++                if (read_conf) {
+                     for (size_t s = 0; s < max_even_k; ++s) {
+                         const float * r = draws + (size_t) (beg + i_draft_beg + (int32_t) s) * n_embd_dec;
+                         const int32_t nc = (int32_t) r[1];
+-                        slot_p[s] = nc > 0 ? r[2 + nc] : 1.0f;
++                        // A candidate-free row has no confidence label for the bridge.
++                        slot_p[s] = nc > 0 ? r[2 + nc] : -1.0f;
++                        slot_policy[s] = nc > 0 ? slot_p[s] : 1.0f;
++                    }
++                    if (use_phase_ctrl) {
++                        target_k = choose_k(slot_p, std::min(eff_p_min > 0.0f ? eff_p_min : 0.02f, 0.05f), slot_policy);
+                     }
+-                    target_k = phase_ctrl.choose_even_k(seq_id, max_even_k, slot_p, n_avail_slots, std::min(eff_p_min > 0.0f ? eff_p_min : 0.02f, 0.05f));
+                 }
+                 float s_cum = 1.0f;
+                 float s_exp_acc = 1.0f;
+@@ -2113,34 +2336,29 @@ public:
+                     result.resize(qsz);
+                     dp.result_q->resize(qsz);
+                 }
+-                phase_ctrl.record_draft_tokens(seq_id, result);
++                finish_proposal(read_conf ? slot_p : nullptr);
+                 continue;
+             }
+ 
+             const bool use_dspark_greedy = (this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+-            const float * conf = ((eff_p_min > 0.0f || use_phase_ctrl) && has_conf_head)
++            const float * conf = ((eff_p_min > 0.0f || use_phase_ctrl || legacy_draft_conf) && has_conf_head)
+                 ? llama_get_embeddings_nextn(ctx_dft)
+                 : nullptr;
+             size_t target_k = max_even_k;
+-            if (use_phase_ctrl && max_even_k >= 2) {
+-                float slot_c[6] = { 0 };
+-                const float * slot_ptr = nullptr;
+-                if (conf) {
+-                    bool ok_c = true;
+-                    for (size_t s = 0; s < max_even_k; ++s) {
+-                        const float c_val = conf[(size_t) (beg + i_draft_beg + (int32_t) s) * n_embd_dec];
+-                        if (!std::isfinite(c_val) || c_val < 0.0f || c_val > 1.001f) {
+-                            ok_c = false;
+-                            break;
+-                        }
+-                        slot_c[s] = c_val;
+-                    }
+-                    if (ok_c) {
+-                        slot_ptr = slot_c;
+-                    }
++            float slot_c[6];
++            const bool read_conf = conf && (use_phase_ctrl || legacy_draft_conf) && max_even_k >= 2;
++            const float * slot_ptr = read_conf ? slot_c : nullptr;
++            bool valid_conf = read_conf;
++            if (read_conf) {
++                for (size_t s = 0; s < max_even_k; ++s) {
++                    const float c = conf[(size_t) (beg + i_draft_beg + (int32_t) s) * n_embd_dec];
++                    slot_c[s] = c;
++                    valid_conf &= c >= 0.0f && c <= 1.001f;
+                 }
++            }
++            if (use_phase_ctrl && max_even_k >= 2) {
+                 const float zero_flr = (eff_p_min > 0.0f && eff_p_min <= 0.10f) ? eff_p_min : 0.02f;
+-                target_k = phase_ctrl.choose_even_k(seq_id, max_even_k, slot_ptr, n_avail_slots, zero_flr);
++                target_k = choose_k(slot_ptr, zero_flr, valid_conf ? slot_c : nullptr);
+             }
+ 
+             static const bool auto_prob_non_rnn = []() {
+@@ -2248,7 +2466,7 @@ public:
+             if (dp.result_q && !dp.result_q->empty()) {
+                 GGML_ASSERT(dp.result_q->size() == result.size());
+             }
+-            phase_ctrl.record_draft_tokens(seq_id, result);
++            finish_proposal(slot_ptr);
+         }
+     }
+ };
+@@ -3067,16 +3285,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         return true;
+     }
+ 
+-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
++    bool set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+-            return;
++            return false;
+         }
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+         if (data.size() != row_bytes) {
+-            return;
++            return false;
+         }
+         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
++        return true;
+     }
+ };
+ 
+@@ -3180,6 +3399,41 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
+     }
+ };
+ 
++static bool k31_code_or_math_cue(std::string_view text) {
++    for (const std::string_view op : {"==", "!=", "<=", ">=", "->", "=>", "::", "+=", "//", "/*", "{}", "[]", "()"}) {
++        if (text.find(op) != text.npos) {
++            return true;
++        }
++    }
++
++    const auto alpha = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
++    const auto ident = [&](char c) { return alpha(c) || (c >= '0' && c <= '9') || c == '_'; };
++    for (const std::string_view keyword : {"def ", "return ", "import "}) {
++        for (size_t i = text.find(keyword); i != text.npos; i = text.find(keyword, i + 1)) {
++            if (i == 0 || !ident(text[i - 1])) {
++                return true;
++            }
++        }
++    }
++    for (size_t i = 0; i + 1 < text.size(); ++i) {
++        if (text[i] == '\\' && alpha(text[i + 1])) {
++            return true;
++        }
++        if (i > 0 && text[i] == '_' && alpha(text[i - 1]) && alpha(text[i + 1])) {
++            return true;
++        }
++        // Indexed expressions and calls need an adjacent identifier and a closing bracket.
++        if (i > 0 && ident(text[i - 1])) {
++            if ((text[i] == '[' && text.find(']', i + 1) != text.npos) ||
++                (text[i] == '(' && text.find(')', i + 1) != text.npos) ||
++                (text[i] == '{' && text.find('}', i + 1) != text.npos)) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+     common_params_speculative_ngram_mod params;
+ 
+@@ -3188,6 +3442,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+ 
+     // enable trace logging if LLAMA_TRACE is set
+     const bool verbose;
++    const llama_vocab * target_vocab;
+ 
+     struct seq_info {
+         // the last position in the prompt that was added to the ngram container
+@@ -3208,7 +3463,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MOD, n_seq, params.ngram_mod.n_max)
+         , params(params.ngram_mod)
+         , mod(params.ngram_mod.n_match, 4*1024*1024)
+-        , verbose(std::getenv("LLAMA_TRACE") != nullptr) {
++        , verbose(std::getenv("LLAMA_TRACE") != nullptr)
++        , target_vocab(params.draft.ctx_tgt ? llama_model_get_vocab(llama_get_model(params.draft.ctx_tgt)) : nullptr) {
+         static_assert(sizeof(llama_token) == sizeof(common_ngram_mod::entry_t));
+ 
+         SPC_TRC("%s", "adding speculative implementation 'ngram-mod'\n");
+@@ -3273,8 +3529,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+         // A server supplies the committed per-slot sampler phase for Kimi.
+         const bool use_policy = dparams.k31_phase >= 0;
+         const int max_draft = use_policy ? policy.limit(seq_id, dparams, params.n_max) : params.n_max;
+-        if (max_draft < params.n_min || k31_is_loop_alarm_active() ||
+-            (policy.skip_ngram_think && policy.in_think(seq_id, dparams))) {
++        const int think_mode = policy.in_think(seq_id, dparams) ? policy.skip_ngram_think : 0;
++        if (max_draft < params.n_min || k31_is_loop_alarm_active() || (think_mode && think_mode != 2)) {
+             sinfo.i_last = (cur_len > n) ? (cur_len - n) : 0;
+             result.clear();
+             sinfo.n_draft_last = 0;
+@@ -3316,27 +3572,43 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+             return;
+         }
+ 
+-        // only return the m tokens that were drafted
+-        for (size_t i = 0; n + i < result.size(); ++i) {
+-            result[i] = result[n + i];
+-        }
+-        result.resize(result.size() - n);
+-
+-        // v11: Clamp ngram-mod draft length to {0, 2, 4, 6} -> verify batch n_tok in {1, 3, 5, 7}
+-        // so composite `--spec-type ngram-mod,draft-dspark` hits 100% of the 4-slot CUDA Graph ring!
++        size_t drafted = result.size() - n;
++        // Preserve even verify buckets for the CUDA Graph ring.
+         static const bool clamp_even6 = []() {
+             const char * s = std::getenv("LLAMA_NGRAM_CLAMP_EVEN6");
+             return s ? (std::atoi(s) != 0) : true;
+         }();
+         if (clamp_even6) {
+-            const size_t qsz = result.size() >= 6 ? 6 : (result.size() >= 4 ? 4 : (result.size() >= 2 ? 2 : 0));
+-            if (qsz < (size_t) params.n_min) {
++            drafted = k31_even_draft(int(drafted));
++            if (drafted < (size_t) params.n_min) {
+                 result.clear();
+-            } else if (qsz < result.size()) {
+-                result.resize(qsz);
++                return;
+             }
+         }
+ 
++        if (think_mode == 2 && drafted > 0) {
++            // Decode only after a hash hit. Include both sides of the proposal boundary.
++            const auto * vocab = target_vocab ? target_vocab : (use_policy ? k31_sampler_target_vocab() : nullptr);
++            if (vocab == nullptr) {
++                result.clear();
++                return;
++            }
++            std::string text;
++            for (size_t i = 0; i < n + drafted; ++i) {
++                if (llama_vocab_is_control(vocab, result[i])) {
++                    text += '\n';
++                } else {
++                    text += common_token_to_piece(vocab, result[i]);
++                }
++            }
++            if (!k31_code_or_math_cue(text)) {
++                result.clear();
++                return;
++            }
++        }
++        result.erase(result.begin(), result.begin() + n);
++        result.resize(drafted);
++
+         // store length of drafted n-gram for later acceptance analysis
+         sinfo.n_draft_last = result.size();
+     }
+@@ -3597,6 +3869,7 @@ struct common_speculative {
+     std::vector<common_speculative_impl *> impl_last;
+ 
+     std::vector<double> synth_probs;
++    std::vector<k31_prefix_observation> draft_observations;
+ 
+     k31_spec_step_prof prof = {};
+ };
+@@ -4200,6 +4473,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         /* .impls       = */ std::move(impls),
+         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+         /* .synth_probs = */ {},
++        /* .draft_observations = */ std::vector<k31_prefix_observation>(n_seq),
+     });
+ 
+     const int32_t n_max_configured = common_speculative_n_max(&params);
+@@ -4252,6 +4526,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+         return;
+     }
+ 
++    if (seq_id >= 0 && size_t(seq_id) < spec->draft_observations.size()) {
++        spec->draft_observations[seq_id] = {};
++    }
+     if (k31_spec_step_prof::enabled()) {
+         spec->prof.reset_seq(seq_id);
+     }
+@@ -4322,10 +4599,12 @@ void common_speculative_draft(common_speculative * spec) {
+     {
+         int n_drafting = 0;
+ 
+-        for (auto & dp : dparams) {
++        for (size_t seq_id = 0; seq_id < dparams.size(); ++seq_id) {
++            const auto & dp = dparams[seq_id];
+             GGML_ASSERT(!dp.drafting || dp.result->empty());
+ 
+             if (dp.drafting) {
++                spec->draft_observations[seq_id] = {};
+                 n_drafting++;
+             }
+         }
+@@ -4389,6 +4668,24 @@ void common_speculative_draft(common_speculative * spec) {
+                     // remember which implementation was used
+                     spec->impl_last[seq_id] = impl.get();
+ 
++                    if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && spec->synth_probs.empty()) {
++                        auto & ds = *static_cast<common_speculative_impl_draft_dspark *>(impl.get());
++                        const auto & proposal = ds.proposals[seq_id];
++                        if (size_t(proposal.prediction.rows) >= result.size()) {
++                            auto & obs = spec->draft_observations[seq_id];
++                            obs.draft = &result;
++                            obs.size = result.size();
++                            obs.proposal = proposal;
++                            if (proposal.calibrated) {
++                                obs.table = &ds.online_calibrator;
++                                if (proposal.probe != 0) {
++                                    obs.probes = &ds.probe_states[seq_id][proposal.prediction.phase];
++                                    obs.probe_start_us = ggml_time_us();
++                                }
++                            }
++                        }
++                    }
++
+                     impl->n_gen_drafts++;
+                     impl->n_gen_tokens += result.size();
+                 }
+@@ -4431,7 +4728,90 @@ void common_speculative_draft(common_speculative * spec) {
+     }
+ }
+ 
++static k31_prefix_observation * k31_find_draft_observation(common_speculative * spec, llama_seq_id slot_id) {
++    if (!spec || slot_id < 0 || size_t(slot_id) >= spec->draft_observations.size()) {
++        return nullptr;
++    }
++    auto & obs = spec->draft_observations[slot_id];
++    return obs.draft ? &obs : nullptr;
++}
++
++void common_speculative_observe_verify(
++        common_speculative * spec, llama_seq_id slot_id, const llama_tokens & draft, size_t accepted) {
++    auto * obs = k31_find_draft_observation(spec, slot_id);
++    if (obs && obs->draft == &draft && obs->size == draft.size()) {
++        obs->observe(accepted);
++    }
++}
++
++common_speculative_draft_conf_scope::common_speculative_draft_conf_scope(
++        common_speculative * spec, llama_seq_id slot_id, const llama_tokens * draft, int n_rows) {
++#ifdef __linux__
++    if (!draft || n_rows < 2 || n_rows > 8 || !spec || spec->dparams.size() != 1 ||
++        k31_is_loop_alarm_active() || k31_draft_policy::env_float("K31_STRATA_FORCE_EXACT_DECODE", 0) != 0.0f) {
++        return;
++    }
++    const auto * obs = k31_find_draft_observation(spec, slot_id);
++    if (!obs || obs->draft != draft || obs->size != draft->size() || obs->size + 1 != size_t(n_rows)) {
++        return;
++    }
++    const char * path = std::getenv("K31_STRATA_LIB");
++    if (!path || !*path) {
++        return;
++    }
++
++    // Kimi's graph loader keeps the plugin RTLD_LOCAL. Pin its existing handle
++    // for this decode without loading a CUDA plugin into CPU-only callers.
++    plugin = dlopen(path, RTLD_NOLOAD | RTLD_NOW | RTLD_LOCAL);
++    if (!plugin) {
++        return;
++    }
++    const auto publish = reinterpret_cast<void (*)(const k31_draft_conf_packet *)>(
++            dlsym(plugin, "k31_strata_publish_draft_conf"));
++    const auto clear = reinterpret_cast<void (*)(uint64_t, int32_t)>(
++            dlsym(plugin, "k31_strata_clear_draft_conf"));
++    if (!publish || !clear) {
++        return;
++    }
++
++    static const uint64_t nonce = [] {
++        uint64_t value = 0;
++        return getrandom(&value, sizeof(value), 0) == sizeof(value) ? value : uint64_t{0};
++    }();
++    if (nonce == 0) {
++        return;
++    }
++    static std::atomic<uint64_t> verify_gen{0};
++    const auto pkt = k31_make_draft_conf(obs->proposal.prediction, obs->size, nonce, ++verify_gen,
++                                       uint32_t(syscall(SYS_gettid)), slot_id);
++    process_nonce = nonce;
++    owner_slot_id = slot_id;
++    clear_conf = clear;
++    publish(&pkt);
++#else
++    (void) spec;
++    (void) slot_id;
++    (void) draft;
++    (void) n_rows;
++#endif
++}
++
++common_speculative_draft_conf_scope::~common_speculative_draft_conf_scope() {
++#ifdef __linux__
++    if (clear_conf) {
++        clear_conf(process_nonce, owner_slot_id);
++    }
++    if (plugin) {
++        dlclose(plugin);
++    }
++#endif
++}
++
+ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
++    if (auto * obs = k31_find_draft_observation(spec, seq_id)) {
++        obs->observe(n_accepted);
++    }
++
+     common_speculative_impl * impl = spec->impl_last[seq_id];
+ 
+     if (impl == nullptr) {
+@@ -4542,14 +4922,16 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
+     return false;
+ }
+ 
+-void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
++bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
+     if (spec == nullptr) {
+-        return;
++        return false;
+     }
+ 
++    bool installed = false;
+     for (auto & impl : spec->impls) {
+-        impl->set_state(seq_id, data);
++        installed |= impl->set_state(seq_id, data);
+     }
++    return installed;
+ }
+ 
+ void common_speculative_print_stats(const common_speculative * spec) {
+@@ -4558,6 +4940,20 @@ void common_speculative_print_stats(const common_speculative * spec) {
+     }
+ 
+     for (const auto & impl : spec->impls) {
++        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK &&
++            k31_draft_policy::env_float("LLAMA_DSPARK_CAL_STATS", 0) == 1.0f) {
++            const auto & ds = *static_cast<const common_speculative_impl_draft_dspark *>(impl.get());
++            for (size_t slot = 0; slot < ds.probe_states.size(); ++slot) {
++                for (int phase = 0; phase < 2; ++phase) {
++                    const auto & stats = ds.probe_states[slot][phase];
++                    std::fprintf(stderr, "[K31-Dcut] slot=%zu phase=%s probes_k2=%" PRIu64 " probes_k4=%" PRIu64
++                                 " probe_accepts=%" PRIu64 " probe_elapsed_us=%" PRIu64 "\n",
++                                 slot, phase ? "think" : "answer", stats.probes_k2, stats.probes_k4,
++                                 stats.probe_accepts, stats.probe_elapsed_us);
++                }
++            }
++        }
++
+         std::string str_perf;
+         if (impl->gen_perf) {
+             std::ostringstream oss;
+diff --git a/common/speculative.h b/common/speculative.h
+index ca7f33f..ddb02a4 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -93,12 +93,33 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
++// A fresh single-slot target verify may expose probabilities until decode completes.
++class common_speculative_draft_conf_scope {
++public:
++    common_speculative_draft_conf_scope(
++            common_speculative * spec, llama_seq_id slot_id, const llama_tokens * draft, int n_rows);
++    ~common_speculative_draft_conf_scope();
++
++    common_speculative_draft_conf_scope(const common_speculative_draft_conf_scope &) = delete;
++    common_speculative_draft_conf_scope & operator=(const common_speculative_draft_conf_scope &) = delete;
++
++private:
++    void * plugin = nullptr;
++    void (*clear_conf)(uint64_t, int32_t) = nullptr;
++    uint64_t process_nonce = 0;
++    int32_t owner_slot_id = -1;
++};
++
++// Record the first verification even if the server must restore and replay the prefix.
++void common_speculative_observe_verify(
++        common_speculative * spec, llama_seq_id slot_id, const llama_tokens & draft, size_t accepted);
++
+ // informs the speculative context that n_accepted tokens were accepted by the target model
+ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+ 
+ // (optional) get/set internal state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+-void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
++bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+ 
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d95736e..99b9632 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2963,45 +2963,66 @@ private:
+         return true;
+     }
+ 
+-    // returns the number of bytes consumed, 0 if there is no usable draft state
+-    // the draft starts empty unless the file holds a draft state that fits the draft context
+-    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
+-        if (ctx_dft != nullptr) {
+-            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
++    // A recognized section can consume bytes without installing usable draft state.
++    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot, bool & draft_restored_ok) const {
++        draft_restored_ok = false;
++        const auto log_failure = [&](const char * reason) {
++            SLT_WRN(slot, "failed to restore draft state from '%s': %s\n", filepath.c_str(), reason);
++        };
++        if (ctx_dft != nullptr && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1)) {
++            log_failure("could not clear the current draft context");
++            return 0;
+         }
+         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
++            log_failure("could not read the draft section offset");
+             return 0;
+         }
+         const size_t n_avail = file_size - offset;
+         size_t n_read = 0;
+-        uint32_t magic   = 0;
+-        uint32_t version = 0;
++        uint32_t magic = 0;
+         if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_DRAFT_MAGIC) {
++            if (ctx_dft != nullptr) {
++                log_failure("missing draft section");
++            }
+             return 0;
+         }
++
++        uint32_t version = 0;
++        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION) {
++            log_failure("missing or unsupported draft section version");
++            return n_read;
++        }
+         std::vector<uint8_t> data_dft;
+         std::vector<uint8_t> data_spec;
+-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
+-            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
+-            !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
+-            SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
+-            return 0;
++        if (!ckpt_read_buf(ifs, data_dft, n_avail, n_read) || !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
++            log_failure("truncated or invalid draft section payload");
++            return n_read;
+         }
+-        if (!data_dft.empty()) {
+-            if (ctx_dft == nullptr ||
+-                llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
+-                if (ctx_dft != nullptr) {
+-                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+-                }
+-                SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
++        if (data_dft.empty() && (ctx_dft != nullptr || data_spec.empty())) {
++            log_failure("missing draft context payload");
++            return n_read;
++        }
++        if (!data_dft.empty() && ctx_dft == nullptr) {
++            log_failure("no draft context is configured for the saved payload");
++            return n_read;
++        }
++        if (ctx_dft != nullptr) {
++            const size_t installed = llama_state_seq_set_data_ext(
++                    ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
++            if (installed != data_dft.size()) {
++                SLT_WRN(slot, "failed to restore draft state from '%s': draft context accepted %zu of %zu bytes\n",
++                        filepath.c_str(), installed, data_dft.size());
+                 return n_read;
+             }
+         }
+-        if (!data_spec.empty()) {
+-            common_speculative_set_state(spec.get(), slot.id, data_spec);
++        if (!data_spec.empty() && !common_speculative_set_state(spec.get(), slot.id, data_spec)) {
++            log_failure("saved speculative state was rejected by the active drafters");
++            return n_read;
+         }
++
++        draft_restored_ok = true;
+         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
+         return n_read;
+     }
+@@ -3383,7 +3404,22 @@ private:
+ 
+                     // nread is the end offset of the llama state payload within the file
+                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
++                    bool draft_restored_ok = false;
++                    size_t nread_dft = 0;
++                    try {
++                        nread_dft = load_slot_draft(filepath, nread + nread_ckpt, *slot, draft_restored_ok);
++                        if ((ctx_dft != nullptr || nread_dft != 0) && !draft_restored_ok) {
++                            throw std::runtime_error("draft state was missing or could not be installed");
++                        }
++                    } catch (const std::exception & err) {
++                        SLT_WRN(*slot, "rejecting slot restore from '%s': %s\n", filepath.c_str(), err.what());
++                        slot->prompt_clear();
++                        if (ctx_dft != nullptr) {
++                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot->id, -1, -1);
++                        }
++                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
+                     size_t nread_policy = 0;
+                     if (const char * fingerprint = k31_anchor_fingerprint()) {
+                         k31_prefix_footer footer = {};
+@@ -4779,6 +4815,19 @@ private:
+             if (k31_strata_active()) {
+                 llama_batch_ext_set_prompt_phase(view, batch.tokens[off].is_prompt);
+             }
++            const server_slot * verify_slot = nullptr;
++            if (spec && slots.size() == 1 && !batch.tokens[off].is_prompt && !batch.has_embd() &&
++                batch.view.size() <= (int32_t) llama_n_ubatch(ctx_tgt)) {
++                const auto & slot = slots.front();
++                // A packet describes one complete anchor + fresh draft in target row order.
++                if (!slot.spec_is_replay && !slot.spec_i_batch.empty() && slot.spec_i_batch.front() == off &&
++                    slot.spec_i_batch.size() == size_t(batch.view.size())) {
++                    verify_slot = &slot;
++                }
++            }
++            const common_speculative_draft_conf_scope conf(
++                    spec.get(), verify_slot ? verify_slot->id : -1,
++                    verify_slot ? &verify_slot->spec_draft : nullptr, batch.view.size());
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, view);
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
+@@ -5051,6 +5100,7 @@ private:
+                 }
+ 
+                 GGML_ASSERT(accepted.size() >= 1);
++                common_speculative_observe_verify(spec.get(), slot.id, slot.spec_draft, accepted.size() - 1);
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 

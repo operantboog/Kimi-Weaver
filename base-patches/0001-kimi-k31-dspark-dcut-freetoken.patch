@@ -1,0 +1,3461 @@
+diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
+index ac2cd26..2474765 100644
+--- a/common/reasoning-budget.cpp
++++ b/common/reasoning-budget.cpp
+@@ -207,6 +207,17 @@ static struct llama_sampler * common_reasoning_budget_init_state(
+ 
+ static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
+ 
++static void common_reasoning_budget_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
++    const auto * s = (const common_reasoning_budget_ctx *) src->ctx;
++    auto *       d = (common_reasoning_budget_ctx *)       dst->ctx;
++    d->remaining           = s->remaining;
++    d->state               = s->state;
++    d->force_pos           = s->force_pos;
++    d->end_match           = s->end_match;
++    d->start_matcher.state = s->start_matcher.state;
++    d->end_matcher.state   = s->end_matcher.state;
++}
++
+ static void common_reasoning_budget_free(struct llama_sampler * smpl) {
+     delete (common_reasoning_budget_ctx *) smpl->ctx;
+ }
+@@ -223,7 +234,7 @@ static struct llama_sampler_i common_reasoning_budget_i = {
+     /* .backend_apply     = */ nullptr,
+     /* .backend_set_input = */ nullptr,
+     /* .backend_reset     = */ nullptr,
+-    /* .copy_state        = */ nullptr,
++    /* .copy_state        = */ common_reasoning_budget_copy_state,
+ };
+ 
+ static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl) {
+@@ -313,3 +324,14 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
+ 
+     return true;
+ }
++
++llama_token common_reasoning_budget_get_forced_token(const struct llama_sampler * smpl) {
++    if (!smpl) {
++        return LLAMA_TOKEN_NULL;
++    }
++    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
++    if (ctx->state == REASONING_BUDGET_FORCING && ctx->force_pos < ctx->forced_tokens.size()) {
++        return ctx->forced_tokens[ctx->force_pos];
++    }
++    return LLAMA_TOKEN_NULL;
++}
+diff --git a/common/reasoning-budget.h b/common/reasoning-budget.h
+index 1b89a04..6e55848 100644
+--- a/common/reasoning-budget.h
++++ b/common/reasoning-budget.h
+@@ -50,3 +50,8 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
+ // Manually transition the reasoning budget sampler into the FORCING state.
+ // Returns true if the transition occurred.
+ bool common_reasoning_budget_force(struct llama_sampler * smpl);
++
++// Returns the next forced token when `smpl` is actively in REASONING_BUDGET_FORCING
++// with remaining forced_tokens, or LLAMA_TOKEN_NULL otherwise (enabling zero-copy
++// coexistence with --backend-sampling when FORCING is inactive).
++llama_token common_reasoning_budget_get_forced_token(const struct llama_sampler * smpl);
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd9..5aef31a 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -8,7 +8,307 @@
+ #include "ggml.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cctype>
++#include <cstdio>
++#include <cstdlib>
++
++static std::atomic<int>      g_k31_prompt_in_think_hint{0};
++static std::atomic<int>      g_k31_prompt_xml_think_hint{0};
++static std::atomic<int>      g_k31_sampler_in_think{0};
++static std::atomic<uint64_t> g_k31_seq_in_think_mask{0};
++static std::atomic<int>      g_k31_loop_alarm_state{0};
++static std::atomic<uint64_t> g_k31_loop_alarm_trips{0};
++static std::atomic<uint64_t> g_k31_loop_stage2_escalations{0};
++static std::atomic<uint64_t> g_k31_think_margin_checked{0};
++static std::atomic<uint64_t> g_k31_think_margin_accepted{0};
++static std::atomic<uint64_t> g_k31_think_margin_regret_unats{0};
++
++static void k31_publish_think_margin_stats() {
++    if (FILE * fp = std::fopen("/dev/shm/k31_think_margin_stats", "w")) {
++        std::fprintf(fp, "%llu %llu %llu %llu\n",
++                     (unsigned long long) g_k31_think_margin_checked.load(std::memory_order_relaxed),
++                     (unsigned long long) g_k31_think_margin_accepted.load(std::memory_order_relaxed),
++                     (unsigned long long) g_k31_think_margin_regret_unats.load(std::memory_order_relaxed),
++                     (unsigned long long) g_k31_loop_alarm_trips.load(std::memory_order_relaxed));
++        std::fclose(fp);
++    }
++}
++
++extern "C" {
++void k31_set_seq_think_phase(int seq_id, int in_think);
++int  k31_is_seq_in_think(int seq_id);
++void k31_set_prompt_think_hint(int in_think, int xml_think);
++int  k31_is_loop_alarm_active(void);
++}
++
++extern "C" void k31_set_seq_think_phase(int seq_id, int in_think) {
++    if (seq_id >= 0 && seq_id < 64) {
++        const uint64_t bit = uint64_t(1) << seq_id;
++        if (in_think) {
++            g_k31_seq_in_think_mask.fetch_or(bit, std::memory_order_relaxed);
++        } else {
++            g_k31_seq_in_think_mask.fetch_and(~bit, std::memory_order_relaxed);
++        }
++    }
++    g_k31_sampler_in_think.store(in_think ? 1 : 0, std::memory_order_relaxed);
++}
++
++extern "C" int k31_is_seq_in_think(int seq_id) {
++    if (seq_id >= 0 && seq_id < 64) {
++        return (g_k31_seq_in_think_mask.load(std::memory_order_relaxed) & (uint64_t(1) << seq_id)) ? 1 : 0;
++    }
++    return g_k31_sampler_in_think.load(std::memory_order_relaxed);
++}
++
++extern "C" void k31_set_prompt_think_hint(int in_think, int xml_think) {
++    g_k31_prompt_in_think_hint.store(in_think ? 1 : 0, std::memory_order_relaxed);
++    g_k31_prompt_xml_think_hint.store(xml_think ? 1 : 0, std::memory_order_relaxed);
++    g_k31_sampler_in_think.store(in_think ? 1 : 0, std::memory_order_relaxed);
++    g_k31_loop_alarm_state.store(0, std::memory_order_relaxed);
++}
++
++extern "C" int k31_is_loop_alarm_active(void) {
++    return g_k31_loop_alarm_state.load(std::memory_order_relaxed);
++}
++
++struct k31_sampler_think_state {
++    bool        track_global   = true;
++    bool        initialized    = false;
++    bool        in_think       = false;
++    bool        used_xml_think = false;
++    bool        loop_tripped   = false;
++    int         loop_trips     = 0;
++    uint32_t    recovery_left  = 0;
++    uint32_t    gen_tokens     = 0;
++    llama_tokens forced_wrapup;
++    size_t      wrapup_pos     = 0;
++    std::string tail;
++    std::string committed_window;
++
++    static void publish_loop_alarm(int val) {
++        g_k31_loop_alarm_state.store(val, std::memory_order_relaxed);
++        if (FILE * fp = std::fopen("/dev/shm/k31_loop_alarm", "w")) {
++            std::fprintf(fp, "%d\n", val);
++            std::fclose(fp);
++        }
++        if (val != 0) {
++            g_k31_loop_alarm_trips.fetch_add(1, std::memory_order_relaxed);
++            k31_publish_think_margin_stats();
++        }
++    }
++
++    void reset() {
++        initialized    = false;
++        in_think       = false;
++        used_xml_think = false;
++        loop_tripped   = false;
++        loop_trips     = 0;
++        recovery_left  = 0;
++        gen_tokens     = 0;
++        forced_wrapup.clear();
++        wrapup_pos     = 0;
++        tail.clear();
++        committed_window.clear();
++        if (track_global) {
++            k31_set_seq_think_phase(0, 0);
++            publish_loop_alarm(0);
++        }
++    }
++
++    void update_from_tail() {
++        if (tail.size() > 160) {
++            tail.erase(0, tail.size() - 96);
++        }
++        const size_t open_k3  = tail.rfind("<|open|>think<|sep|>");
++        const size_t open_xml = tail.rfind("<think>");
++        size_t last_open = std::string::npos;
++        if (open_k3 != std::string::npos && (open_xml == std::string::npos || open_k3 >= open_xml)) {
++            last_open = open_k3;
++            used_xml_think = false;
++        } else if (open_xml != std::string::npos) {
++            last_open = open_xml;
++            used_xml_think = true;
++        }
++
++        size_t last_close = std::string::npos;
++        for (const char * tag : { "<|close|>think<|sep|>", "<|open|>response<|sep|>", "<|open|>tools<|sep|>" }) {
++            const size_t pos = tail.rfind(tag);
++            if (pos != std::string::npos && (last_close == std::string::npos || pos > last_close)) {
++                last_close = pos;
++            }
++        }
++        if (used_xml_think) {
++            const size_t xml_c = tail.rfind("</think>");
++            if (xml_c != std::string::npos && (last_close == std::string::npos || xml_c > last_close)) {
++                last_close = xml_c;
++            }
++        }
++
++        if (last_close != std::string::npos && (last_open == std::string::npos || last_close > last_open)) {
++            if (in_think) {
++                in_think       = false;
++                used_xml_think = false;
++                forced_wrapup.clear();
++                wrapup_pos     = 0;
++                tail.clear();
++                committed_window.clear();
++                if (track_global) {
++                    k31_set_seq_think_phase(0, 0);
++                }
++                if (loop_tripped) {
++                    loop_tripped  = false;
++                    recovery_left = 0;
++                    if (track_global) {
++                        publish_loop_alarm(0);
++                    }
++                }
++            }
++        } else if (last_open != std::string::npos) {
++            if (!in_think) {
++                in_think = true;
++                committed_window.clear();
++                if (track_global) {
++                    k31_set_seq_think_phase(0, 1);
++                }
++            }
++        }
++    }
++
++    void init_from_generation_prompt(const std::string & gen_prompt) {
++        reset();
++        if (!gen_prompt.empty()) {
++            initialized = true;
++            tail = gen_prompt.size() > 128 ? gen_prompt.substr(gen_prompt.size() - 128) : gen_prompt;
++            update_from_tail();
++            if (track_global) {
++                k31_set_seq_think_phase(0, in_think ? 1 : 0);
++            }
++        }
++    }
++
++    void ensure_initialized() {
++        if (!initialized) {
++            initialized    = true;
++            in_think       = (g_k31_prompt_in_think_hint.load(std::memory_order_relaxed) != 0);
++            used_xml_think = (g_k31_prompt_xml_think_hint.load(std::memory_order_relaxed) != 0);
++            if (track_global) {
++                k31_set_seq_think_phase(0, in_think ? 1 : 0);
++            }
++        }
++    }
++
++    // WP4-S4: Universal Two-Stage LoopGuard across <think>, answer, and tool calls.
++    void feed_token(const llama_vocab * vocab, struct llama_sampler * rbudget, llama_token token) {
++        ensure_initialized();
++        gen_tokens++;
++        if (!forced_wrapup.empty()) {
++            if (wrapup_pos < forced_wrapup.size() && forced_wrapup[wrapup_pos] == token) {
++                wrapup_pos++;
++                if (wrapup_pos >= forced_wrapup.size()) {
++                    forced_wrapup.clear();
++                    wrapup_pos = 0;
++                }
++            } else {
++                forced_wrapup.clear();
++                wrapup_pos = 0;
++            }
++        }
++        if (loop_tripped && loop_trips < 2 && recovery_left > 0) {
++            if (--recovery_left == 0) {
++                loop_tripped = false;
++                committed_window.clear();
++                if (track_global) {
++                    publish_loop_alarm(0);
++                }
++            }
++        }
++        const std::string piece = vocab ? common_token_to_piece(vocab, token, true) : std::string();
++        if (piece.empty()) {
++            return;
++        }
++        tail += piece;
++        update_from_tail();
++        committed_window += piece;
++        if (committed_window.size() > 4096) {
++            committed_window.erase(0, committed_window.size() - 3072);
++        }
++        if (!loop_tripped && committed_window.size() >= 192) {
++            const std::string needle = committed_window.substr(committed_window.size() - 48);
++            int occ = 0;
++            size_t pos = 0;
++            while ((pos = committed_window.find(needle, pos)) != std::string::npos) {
++                occ++;
++                pos += 48;
++            }
++            if (occ >= 3) {
++                loop_tripped = true;
++                loop_trips++;
++                recovery_left = (loop_trips >= 2) ? 0u : 64u;
++                const int stage = (loop_trips >= 2) ? 2 : 1;
++                if (stage == 2) {
++                    g_k31_loop_stage2_escalations.fetch_add(1, std::memory_order_relaxed);
++                    static const bool env_loop_wrap = []() {
++                        const char * s = std::getenv("LLAMA_K31_LOOP_WRAPUP");
++                        return s ? (std::atoi(s) != 0) : true;
++                    }();
++                    if (in_think && env_loop_wrap) {
++                        if (rbudget) {
++                            common_reasoning_budget_force(rbudget);
++                        } else if (vocab && forced_wrapup.empty()) {
++                            const char * wrap_msg = used_xml_think
++                                ? "\n\nWrapping up concisely.\n</think>\n"
++                                : "\n\nWrapping up concisely.\n<|close|>think<|sep|>";
++                            forced_wrapup = common_tokenize(vocab, wrap_msg, false, true);
++                            wrapup_pos    = 0;
++                        }
++                    }
++                }
++                if (track_global) {
++                    publish_loop_alarm(stage);
++                }
++                LOG_INF("[K31-LoopGuard] Universal sampler Stage %d tripped exact-616E fallback (phase=%s, wrapup_toks=%zu, escalations=%llu)\n",
++                        stage, in_think ? "think" : "answer", forced_wrapup.size(),
++                        (unsigned long long) g_k31_loop_stage2_escalations.load(std::memory_order_relaxed));
++            }
++        }
++    }
++};
++
++static bool k31_is_safe_think_prose_piece(const std::string & s) {
++    if (s.empty() || s.size() > 24) {
++        return false;
++    }
++    bool has_alpha = false;
++    std::string word_lc;
++    word_lc.reserve(s.size());
++    for (unsigned char ch : s) {
++        if (ch >= 'a' && ch <= 'z') {
++            has_alpha = true;
++            word_lc.push_back((char) ch);
++        } else if (ch >= 'A' && ch <= 'Z') {
++            has_alpha = true;
++            word_lc.push_back((char) (ch - 'A' + 'a'));
++        } else if (ch == ' ' || ch == ',' || ch == '.') {
++            continue;
++        } else {
++            return false; // Reject digits, newlines, operators, brackets, quotes, tags, non-ASCII
++        }
++    }
++    if (!has_alpha) {
++        return false;
++    }
++    // Never substitute polarity/negation/boolean tokens inside <think>
++    static constexpr const char * k_deny[] = {
++        "not", "no", "never", "none", "nor", "neither", "without", "cannot", "cant", "false", "true"
++    };
++    for (const char * d : k_deny) {
++        if (word_lc == d) {
++            return false;
++        }
++    }
++    return true;
++}
+ #include <climits>
+ #include <cmath>
+ #include <cstring>
+@@ -125,8 +425,19 @@ struct common_sampler {
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
+ 
++    const llama_vocab *      k31_vocab = nullptr;
++    k31_sampler_think_state  k31_think = {};
++    std::vector<llama_token> rbudget_prefill_tokens = {};
++
+     void reset() {
+         prev.clear();
++        k31_think.init_from_generation_prompt(params.generation_prompt);
++        if (rbudget) {
++            llama_sampler_reset(rbudget);
++            for (const auto & tok : rbudget_prefill_tokens) {
++                llama_sampler_accept(rbudget, tok);
++            }
++        }
+ 
+         llama_sampler_reset(chain);
+     }
+@@ -353,7 +664,30 @@ struct common_sampler * common_sampler_init(
+ 
+         bool use_adaptive_p = false; // see below
+ 
++        static const int k31_greedy_topk = []() {
++            const char * s = std::getenv("LLAMA_K31_GREEDY_TOPK");
++            return s ? std::clamp(std::atoi(s), 0, 32) : 8;
++        }();
++        const bool is_pure_greedy = params.n_probs == 0 && !params.samplers.empty() &&
++            params.xtc_probability <= 0.0f &&
++            ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp <= 0.0f && params.dynatemp_range <= 0.0f) ||
++             (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
++
+         for (const auto & cnstr : params.samplers) {
++            if (is_pure_greedy && k31_greedy_topk > 1) {
++                // Skip tail-truncation & temp<=0 argmax collapse before top_k(8)+greedy() so GPU backend exports
++                // exact Top-8 (candidate, logit) pairs (64 B) alongside exact greedy argmax with 0 softmax overhead!
++                if (cnstr == COMMON_SAMPLER_TYPE_TOP_K ||
++                    cnstr == COMMON_SAMPLER_TYPE_TOP_P ||
++                    cnstr == COMMON_SAMPLER_TYPE_MIN_P ||
++                    cnstr == COMMON_SAMPLER_TYPE_TYPICAL_P ||
++                    cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA ||
++                    cnstr == COMMON_SAMPLER_TYPE_XTC ||
++                    cnstr == COMMON_SAMPLER_TYPE_TEMPERATURE ||
++                    (cnstr == COMMON_SAMPLER_TYPE_DRY && params.dry_multiplier <= 0.0f)) {
++                    continue;
++                }
++            }
+             switch (cnstr) {
+                 case COMMON_SAMPLER_TYPE_DRY:
+                     {
+@@ -411,6 +745,9 @@ struct common_sampler * common_sampler_init(
+             const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
+                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
++            if (greedy && is_pure_greedy && k31_greedy_topk > 1) {
++                samplers.push_back(llama_sampler_init_top_k(k31_greedy_topk));
++            }
+             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+         }
+     } else if (params.mirostat == 1) {
+@@ -433,11 +770,9 @@ struct common_sampler * common_sampler_init(
+         params.backend_sampling = false;
+     }
+ 
+-    if (rbudget && params.backend_sampling) {
+-        LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
+-
+-        params.backend_sampling = false;
+-    }
++    // WP4-S4: Keep params.backend_sampling = true when rbudget is present without grammar!
++    // rbudget is pure state-tracking in IDLE/COUNTING/WAITING_UTF8/DONE (0 logit modification),
++    // and emits forced_tokens deterministically via common_reasoning_budget_get_forced_token() when FORCING.
+ 
+     auto * result = new common_sampler {
+         /* .params  = */ params,
+@@ -450,6 +785,12 @@ struct common_sampler * common_sampler_init(
+         // mix it, the chain and the draft are seeded from this one too
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+     };
++    result->k31_vocab              = vocab;
++    result->k31_think.track_global = !params.samplers.empty();
++    result->k31_think.init_from_generation_prompt(params.generation_prompt);
++    if (rbudget) {
++        result->rbudget_prefill_tokens = std::move(prefill_tokens);
++    }
+ 
+     return result;
+ }
+@@ -513,6 +854,10 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
+     llama_sampler_accept(gsmpl->chain, token);
+ 
+     gsmpl->prev.push_back(token);
++
++    if (is_generated && gsmpl->k31_vocab && token != LLAMA_TOKEN_NULL) {
++        gsmpl->k31_think.feed_token(gsmpl->k31_vocab, gsmpl->rbudget, token);
++    }
+ }
+ 
+ void common_sampler_reset(struct common_sampler * gsmpl) {
+@@ -524,7 +869,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
+ }
+ 
+ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+-    return new common_sampler {
++    auto * cloned = new common_sampler {
+         /* .params  = */ gsmpl->params,
+         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+@@ -534,6 +879,10 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
+     };
++    cloned->k31_vocab              = gsmpl->k31_vocab;
++    cloned->k31_think              = gsmpl->k31_think;
++    cloned->rbudget_prefill_tokens = gsmpl->rbudget_prefill_tokens;
++    return cloned;
+ }
+ 
+ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+@@ -548,13 +897,16 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     llama_sampler_copy(src->rbudget, dst->rbudget);
+     llama_sampler_copy(src->chain,   dst->chain);
+ 
+-    dst->params     = src->params;
+-    dst->prev       = src->prev;
+-    dst->cur        = src->cur;
+-    dst->cur_p      = src->cur_p;
+-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+-    dst->rng        = src->rng;
+-    dst->t_total_us = src->t_total_us;
++    dst->params                 = src->params;
++    dst->prev                   = src->prev;
++    dst->cur                    = src->cur;
++    dst->cur_p                  = src->cur_p;
++    dst->cur_p.data             = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
++    dst->rng                    = src->rng;
++    dst->t_total_us             = src->t_total_us;
++    dst->k31_vocab              = src->k31_vocab;
++    dst->k31_think              = src->k31_think;
++    dst->rbudget_prefill_tokens = src->rbudget_prefill_tokens;
+ }
+ 
+ void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
+@@ -624,6 +976,67 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
++    static const float env_loop_pen = []() {
++        const char * s = std::getenv("LLAMA_K31_LOOP_PENALTY");
++        return s ? std::strtof(s, nullptr) : 1.15f; // Active strictly during Stage-1 64-token recovery window (0 effect unless loop trips!)
++    }();
++
++    // Stage-2 LoopGuard graceful wrap-up transition into </think> / <|close|>think<|sep|> when backend sampling is active:
++    if (!gsmpl->k31_think.forced_wrapup.empty() && gsmpl->k31_think.wrapup_pos < gsmpl->k31_think.forced_wrapup.size()) {
++        const llama_token forced_id = gsmpl->k31_think.forced_wrapup[gsmpl->k31_think.wrapup_pos];
++        gsmpl->cur.assign(1, llama_token_data{ forced_id, 0.0f, 1.0f });
++        gsmpl->cur_p = { gsmpl->cur.data(), 1, 0, true };
++        return forced_id;
++    }
++
++    // WP4-S4: Emit reasoning_budget forced_tokens directly when FORCING is active (handles single decode,
++    // greedy sample_and_accept_n, AND temp>0 sample_and_accept_n_rejection via cur_p = {{forced_rb_id, 0, 1.0f}}).
++    const llama_token forced_rb_id = common_reasoning_budget_get_forced_token(gsmpl->rbudget);
++    if (!gsmpl->grmr && forced_rb_id != LLAMA_TOKEN_NULL) {
++        gsmpl->cur.assign(1, llama_token_data{ forced_rb_id, 0.0f, 1.0f });
++        gsmpl->cur_p = { gsmpl->cur.data(), 1, 0, true };
++        return forced_rb_id;
++    }
++
++    // Fast pre-set_logits shortcut ONLY when greedy backend sampler computed the token on GPU (sampled_probs == nullptr)
++    // and no CPU candidates/grammar/probs are needed. When sampled_probs != nullptr (temp > 0), fall through to
++    // set_logits() so cur_p is populated (<0.2 us over top-k candidates) for lossless rejection sampling!
++    if (!gsmpl->grmr && forced_rb_id == LLAMA_TOKEN_NULL && gsmpl->params.n_probs == 0 && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
++        if (env_loop_pen > 1.0f && gsmpl->k31_think.loop_tripped && gsmpl->k31_think.recovery_left > 0 && gsmpl->k31_think.gen_tokens > 0) {
++            const float *       s_logits = llama_get_sampled_logits_ith(ctx, idx);
++            const llama_token * s_ids    = llama_get_sampled_candidates_ith(ctx, idx);
++            const uint32_t      s_cnt    = (s_logits && s_ids) ? llama_get_sampled_logits_count_ith(ctx, idx) : 0;
++            if (s_cnt > 1 && s_cnt <= 32) {
++                const size_t lookback = std::min<size_t>({ size_t(64), size_t(gsmpl->k31_think.gen_tokens), gsmpl->prev.size() });
++                float       best_l  = -INFINITY;
++                llama_token best_id = s_ids[0];
++                for (uint32_t c = 0; c < s_cnt; ++c) {
++                    float l = s_logits[c];
++                    const llama_token cid = s_ids[c];
++                    bool seen_in_reply = false;
++                    for (size_t r = 0; r < lookback; ++r) {
++                        if (gsmpl->prev.rat(r) == cid) {
++                            seen_in_reply = true;
++                            break;
++                        }
++                    }
++                    if (seen_in_reply) {
++                        l = (l <= 0.0f) ? (l * env_loop_pen) : (l / env_loop_pen);
++                    }
++                    if (l > best_l) {
++                        best_l  = l;
++                        best_id = cid;
++                    }
++                }
++                return best_id;
++            }
++        }
++        id = llama_get_sampled_token_ith(ctx, idx);
++        if (id != LLAMA_TOKEN_NULL) {
++            return id;
++        }
++    }
++
+     gsmpl->set_logits(ctx, idx);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+@@ -634,8 +1047,85 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+         if (id != LLAMA_TOKEN_NULL) {
+             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+ 
+-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
++            GGML_ASSERT(!gsmpl->grmr && "using grammar in combination with backend sampling is not supported");
++            GGML_ASSERT(common_reasoning_budget_get_forced_token(gsmpl->rbudget) == LLAMA_TOKEN_NULL &&
++                        "reasoning budget FORCING must be handled before backend-sampled token return");
++
++            // WP4-S4: Apply Stage-1 LoopGuard 64-token reply-only recovery penalty even when backend sampler
++            // produced sampled_probs != nullptr (temp > 0) or n_probs > 0!
++            bool penalized_any = false;
++            if (env_loop_pen > 1.0f && gsmpl->k31_think.loop_tripped && gsmpl->k31_think.recovery_left > 0 &&
++                gsmpl->k31_think.gen_tokens > 0 && cur_p.size > 0) {
++                const size_t lookback = std::min<size_t>({ size_t(64), size_t(gsmpl->k31_think.gen_tokens), gsmpl->prev.size() });
++                for (size_t r = 0; r < lookback; ++r) {
++                    const llama_token seen_id = gsmpl->prev.rat(r);
++                    bool dup = false;
++                    for (size_t r2 = 0; r2 < r; ++r2) {
++                        if (gsmpl->prev.rat(r2) == seen_id) {
++                            dup = true;
++                            break;
++                        }
++                    }
++                    if (dup) {
++                        continue;
++                    }
++                    for (size_t k = 0; k < cur_p.size; ++k) {
++                        if (cur_p.data[k].id == seen_id && cur_p.data[k].logit > -INFINITY) {
++                            cur_p.data[k].logit = (cur_p.data[k].logit <= 0.0f)
++                                ? (cur_p.data[k].logit * env_loop_pen)
++                                : (cur_p.data[k].logit / env_loop_pen);
++                            penalized_any = true;
++                            break;
++                        }
++                    }
++                }
++            }
++
++            if (penalized_any) {
++                cur_p.sorted = false;
++                if (llama_get_sampled_probs_ith(ctx, idx) != nullptr) {
++                    float max_l = -INFINITY;
++                    for (size_t k = 0; k < cur_p.size; ++k) {
++                        if (cur_p.data[k].logit > max_l) {
++                            max_l = cur_p.data[k].logit;
++                        }
++                    }
++                    float sum_p = 0.0f;
++                    for (size_t k = 0; k < cur_p.size; ++k) {
++                        const float p = (cur_p.data[k].logit > -INFINITY) ? std::exp(cur_p.data[k].logit - max_l) : 0.0f;
++                        cur_p.data[k].p = p;
++                        sum_p += p;
++                    }
++                    if (sum_p > 0.0f) {
++                        const float inv_sum = 1.0f / sum_p;
++                        for (size_t k = 0; k < cur_p.size; ++k) {
++                            cur_p.data[k].p *= inv_sum;
++                        }
++                        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
++                        float u = uni(gsmpl->rng);
++                        size_t chosen = cur_p.size - 1;
++                        for (size_t k = 0; k < cur_p.size; ++k) {
++                            u -= cur_p.data[k].p;
++                            if (u <= 0.0f) {
++                                chosen = k;
++                                break;
++                            }
++                        }
++                        cur_p.selected = (int64_t) chosen;
++                        id = cur_p.data[chosen].id;
++                    }
++                } else {
++                    size_t best_k = 0;
++                    for (size_t k = 1; k < cur_p.size; ++k) {
++                        if (cur_p.data[k].logit > cur_p.data[best_k].logit) {
++                            best_k = k;
++                        }
++                    }
++                    cur_p.selected = (int64_t) best_k;
++                    id = cur_p.data[best_k].id;
++                }
++                return id;
++            }
+ 
+             for (size_t i = 0; i < cur_p.size; ++i) {
+                 if (cur_p.data[i].id == id) {
+@@ -651,6 +1141,34 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     // apply reasoning budget first
+     llama_sampler_apply(rbudget, &cur_p);
+ 
++    // Stage-1 LoopGuard 64-token reply-only penalty on CPU cur_p path (for temp>0 or -sm tensor):
++    if (env_loop_pen > 1.0f && gsmpl->k31_think.loop_tripped && gsmpl->k31_think.recovery_left > 0 &&
++        gsmpl->k31_think.gen_tokens > 0 && forced_rb_id == LLAMA_TOKEN_NULL) {
++        const size_t lookback = std::min<size_t>({ size_t(64), size_t(gsmpl->k31_think.gen_tokens), gsmpl->prev.size() });
++        for (size_t r = 0; r < lookback; ++r) {
++            const llama_token seen_id = gsmpl->prev.rat(r);
++            bool dup = false;
++            for (size_t r2 = 0; r2 < r; ++r2) {
++                if (gsmpl->prev.rat(r2) == seen_id) {
++                    dup = true;
++                    break;
++                }
++            }
++            if (dup) {
++                continue;
++            }
++            for (size_t k = 0; k < cur_p.size; ++k) {
++                if (cur_p.data[k].id == seen_id && cur_p.data[k].logit > -INFINITY) {
++                    cur_p.data[k].logit = (cur_p.data[k].logit <= 0.0f)
++                        ? (cur_p.data[k].logit * env_loop_pen)
++                        : (cur_p.data[k].logit / env_loop_pen);
++                    cur_p.sorted = false;
++                    break;
++                }
++            }
++        }
++    }
++
+     if (grammar_first && grammar_should_apply(gsmpl)) {
+         llama_sampler_apply(grmr, &cur_p);
+     }
+@@ -703,9 +1221,86 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+ 
+     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+ 
++    static const float env_think_margin = []() {
++        const char * s = std::getenv("LLAMA_K31_THINK_MARGIN");
++        return s ? std::strtof(s, nullptr) : 0.0f; // Default 0.0 = strict greedy
++    }();
++    float delta_think = env_think_margin;
++    if (FILE * kfp = std::fopen("/dev/shm/k31_dspark_knobs", "r")) {
++        float kp = 0.0f, kc = 0.0f, km = 0.0f, kd = delta_think;
++        int   ka = 0;
++        if (std::fscanf(kfp, "%f %f %f %d %f", &kp, &kc, &km, &ka, &kd) >= 5) {
++            delta_think = kd;
++        }
++        std::fclose(kfp);
++    }
++    gsmpl->k31_vocab = vocab;
++    gsmpl->k31_think.ensure_initialized();
++    const bool is_strict_greedy_sampler =
++        gsmpl->params.n_probs == 0 &&
++        gsmpl->params.mirostat == 0 &&
++        gsmpl->params.xtc_probability <= 0.0f &&
++        !gsmpl->params.samplers.empty() &&
++        ((gsmpl->params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE &&
++          gsmpl->params.temp <= 0.0f && gsmpl->params.dynatemp_range <= 0.0f) ||
++         (gsmpl->params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && gsmpl->params.top_k == 1));
++    bool margin_touched = false;
++
+     size_t i = 0;
+     for (; i < draft.size(); i++) {
+-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
++        llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
++
++        // v11 Opt-in State-Consistent <think> Top-8 Bounded-Margin Verification:
++        // Strictly restricted to deterministic greedy requests (temp<=0, no dynatemp/mirostat/grammar/probs),
++        // inside <think> prose, no loop alarm, rbudget FORCING inactive, and non-negation alphabetic prose pieces only.
++        if (delta_think > 0.0f && is_strict_greedy_sampler && id != draft[i] &&
++            gsmpl->k31_think.in_think && !gsmpl->k31_think.loop_tripped && !k31_is_loop_alarm_active() &&
++            !gsmpl->grmr && common_reasoning_budget_get_forced_token(gsmpl->rbudget) == LLAMA_TOKEN_NULL &&
++            !llama_vocab_is_eog(vocab, id) && !llama_vocab_is_eog(vocab, draft[i]) &&
++            !llama_vocab_is_control(vocab, id) && !llama_vocab_is_control(vocab, draft[i])) {
++            const float *       s_logits = llama_get_sampled_logits_ith(ctx, idxs[i]);
++            const llama_token * s_ids    = llama_get_sampled_candidates_ith(ctx, idxs[i]);
++            const uint32_t      s_cnt    = s_logits && s_ids ? llama_get_sampled_logits_count_ith(ctx, idxs[i]) : 0;
++            const bool          use_cpu_cur_p = (s_cnt == 0 && gsmpl->cur_p.data != nullptr &&
++                                                 gsmpl->cur_p.size > 1 && gsmpl->cur_p.size <= 32);
++            const uint32_t      cand_cnt = (s_cnt > 1 && s_cnt <= 32) ? s_cnt : (use_cpu_cur_p ? (uint32_t) gsmpl->cur_p.size : 0);
++            if (cand_cnt > 1) {
++                margin_touched = true;
++                g_k31_think_margin_checked.fetch_add(1, std::memory_order_relaxed);
++                float max_logit   = -INFINITY;
++                float draft_logit = -INFINITY;
++                bool  found_draft = false;
++                for (uint32_t c = 0; c < cand_cnt; ++c) {
++                    const float       cl  = use_cpu_cur_p ? gsmpl->cur_p.data[c].logit : s_logits[c];
++                    const llama_token cid = use_cpu_cur_p ? gsmpl->cur_p.data[c].id    : s_ids[c];
++                    if (cl > max_logit) {
++                        max_logit = cl;
++                    }
++                    if (cid == draft[i]) {
++                        draft_logit = cl;
++                        found_draft = true;
++                    }
++                }
++                const float regret = max_logit - draft_logit;
++                if (found_draft && regret >= 0.0f && regret <= delta_think) {
++                    const std::string p_tgt = common_token_to_piece(vocab, id, true);
++                    const std::string p_dft = common_token_to_piece(vocab, draft[i], true);
++                    if (k31_is_safe_think_prose_piece(p_tgt) && k31_is_safe_think_prose_piece(p_dft)) {
++                        id = draft[i];
++                        const uint64_t n_acc = g_k31_think_margin_accepted.fetch_add(1, std::memory_order_relaxed) + 1;
++                        const uint64_t reg_u = g_k31_think_margin_regret_unats.fetch_add(
++                            (uint64_t)(regret * 1e6f), std::memory_order_relaxed) + (uint64_t)(regret * 1e6f);
++                        if ((n_acc % 200) == 0) {
++                            const uint64_t n_chk = g_k31_think_margin_checked.load(std::memory_order_relaxed);
++                            LOG_INF("[K31-ThinkMargin] delta=%.3f accepted=%llu/%llu (%.1f%%) mean_logit_regret=%.4f\n",
++                                    delta_think, (unsigned long long) n_acc, (unsigned long long) n_chk,
++                                    100.0 * (double) n_acc / std::max<uint64_t>(1, n_chk),
++                                    (double) reg_u / (1e6 * (double) n_acc));
++                        }
++                    }
++                }
++            }
++        }
+ 
+         common_sampler_accept(gsmpl, id, true);
+ 
+@@ -717,6 +1312,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+             break;
+         }
+     }
++    if (margin_touched) {
++        k31_publish_think_margin_stats();
++    }
+ 
+     if (i == draft.size()) {
+         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..2cf59e7 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1089,12 +1089,19 @@ protected:
+         batch        = common_batch(ctx_dft);
+         batch_inject = common_batch(ctx_dft);
+ 
++        // K31-002 + WP4-S4: DSpark always uses GPU greedy chain for temp<=0 (non-Markov path),
++        // while temp>0 requests use DSpark's GPU Markov draws + lossless rejection sampling via sampled[seq_id].
++        const bool use_dspark_greedy = (this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+         smpls.resize(n_seq);
+         for (auto & s : smpls) {
+             common_params_sampling sparams;
+-            sparams.no_perf  = false;
+-            sparams.top_k    = 10;
+-            sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
++            sparams.no_perf = false;
++            if (use_dspark_greedy) {
++                sparams.samplers = {};
++            } else {
++                sparams.top_k    = 10;
++                sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
++            }
+             s.reset(common_sampler_init(model_dft, sparams));
+         }
+ 
+@@ -1103,7 +1110,12 @@ protected:
+         if (this->params.backend_sampling && opt.backend_sampling) {
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
++                // Attach top_k(10) -> greedy() on CUDA3 so temp<=0 gets 0-copy GPU greedy token IDs (K31-002)
++                // AND temp>0 gets top-10 GPU candidate logits/IDs for lossless rejection sampling on non-f_rnn DSpark!
+                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
++                if (use_dspark_greedy) {
++                    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
++                }
+ 
+                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
+                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
+@@ -1370,10 +1382,392 @@ public:
+     }
+ };
+ 
++#include <atomic>
++
++extern "C" {
++void k31_set_prompt_think_hint(int in_think, int xml_think);
++void k31_set_seq_think_phase(int seq_id, int in_think);
++int  k31_is_seq_in_think(int seq_id);
++int  k31_is_loop_alarm_active(void);
++}
++
++static std::atomic<int> g_k31_live_ngram_skip_think{-1};
++
++// v11 + WP4-S4: Phase-Aware (<think> k<=2 vs. response k<=6) Online Controller + Two-Stage LoopGuard for DSpark
++struct k31_phase_adapt_ctrl {
++    struct seq_state {
++        int                      phase              = 0; // 0 = THINK, 1 = ANSWER/RESPONSE
++        bool                     used_xml_think     = false;
++        uint64_t                 req_epoch          = 0;
++        size_t                   synced_prompt_len  = 0;
++        std::string              tail;
++        std::string              committed_window;
++        bool                     loop_alarm_tripped = false;
++        int                      loop_trips         = 0;
++        uint32_t                 recovery_left      = 0;
++        std::vector<llama_token> pending_draft;
++        int                      pending_phase      = 0;
++        float                    pending_cum_c[6]   = {0};
++        bool                     step_armed         = false;
++        bool                     last_full_accept   = false;
++    };
++
++    struct pending_meas_state {
++        bool         valid      = false;
++        bool         accepted   = false;
++        int          n_act_seqs = 0;
++        llama_seq_id seq_id     = -1;
++        uint64_t     req_epoch  = 0;
++        int          phase      = 0;
++        int          bucket     = -1;
++        int64_t      t_start_us = 0;
++    };
++
++    std::vector<seq_state> seqs;
++    pending_meas_state     pending_meas;
++    float                  surv_ewma[2][6]     = {
++        { 0.68f, 0.46f, 0.31f, 0.21f, 0.14f, 0.09f },
++        { 0.84f, 0.71f, 0.60f, 0.50f, 0.42f, 0.35f },
++    };
++    float                  cum_conf_ewma[2][6] = {
++        { 0.42f, 0.22f, 0.12f, 0.07f, 0.04f, 0.025f },
++        { 0.72f, 0.54f, 0.40f, 0.30f, 0.22f, 0.16f },
++    };
++    float                  step_us_ewma[2][4]  = {
++        { 126000.0f, 133000.0f, 152000.0f, 171000.0f },
++        { 126000.0f, 133000.0f, 152000.0f, 171000.0f },
++    };
++    uint32_t               raw_seen[2][4]      = {{0}};
++    uint32_t               step_obs[2][4]      = {{0}};
++    uint64_t               phase_steps[2]      = {0, 0};
++    uint64_t               bucket_picks[2][4]  = {{0}};
++
++    static void write_loop_alarm(int val) {
++        if (FILE * fp = std::fopen("/dev/shm/k31_loop_alarm", "w")) {
++            std::fprintf(fp, "%d\n", val);
++            std::fclose(fp);
++        }
++    }
++
++    static bool env_default_enabled() {
++        static const bool en = []() {
++            const char * s = std::getenv("LLAMA_DSPARK_PHASE_ADAPT");
++            return s ? (std::atoi(s) != 0) : false; // Default OFF: fixed D-cut outperformed PhaseAdapt (14.54 vs 13.29 tok/s)
++        }();
++        return en;
++    }
++
++    void init_seqs(size_t n_seq) {
++        seqs.assign(n_seq, seq_state{});
++        pending_meas = pending_meas_state{};
++        write_loop_alarm(0);
++    }
++
++    void update_phase_from_tail(seq_state & st) {
++        if (st.tail.size() > 160) {
++            st.tail.erase(0, st.tail.size() - 96);
++        }
++        const size_t open_k3  = st.tail.rfind("<|open|>think<|sep|>");
++        const size_t open_xml = st.tail.rfind("<think>");
++        size_t last_open = std::string::npos;
++        if (open_k3 != std::string::npos && (open_xml == std::string::npos || open_k3 >= open_xml)) {
++            last_open = open_k3;
++            st.used_xml_think = false;
++        } else if (open_xml != std::string::npos) {
++            last_open = open_xml;
++            st.used_xml_think = true;
++        }
++
++        size_t last_close = std::string::npos;
++        for (const char * tag : { "<|close|>think<|sep|>", "<|open|>response<|sep|>", "<|open|>tools<|sep|>" }) {
++            const size_t pos = st.tail.rfind(tag);
++            if (pos != std::string::npos && (last_close == std::string::npos || pos > last_close)) {
++                last_close = pos;
++            }
++        }
++        if (st.used_xml_think) {
++            const size_t xml_c = st.tail.rfind("</think>");
++            if (xml_c != std::string::npos && (last_close == std::string::npos || xml_c > last_close)) {
++                last_close = xml_c;
++            }
++        }
++
++        if (last_close != std::string::npos && (last_open == std::string::npos || last_close > last_open)) {
++            if (st.phase != 1) {
++                st.phase          = 1;
++                st.used_xml_think = false;
++                st.tail.clear();
++                st.committed_window.clear();
++                if (st.loop_alarm_tripped) {
++                    st.loop_alarm_tripped = false;
++                    st.recovery_left      = 0;
++                    write_loop_alarm(0);
++                }
++            }
++        } else if (last_open != std::string::npos) {
++            if (st.phase != 0) {
++                st.phase = 0;
++                st.committed_window.clear();
++            }
++        }
++    }
++
++    void feed_token(llama_seq_id seq_id, llama_context * ctx_dft, llama_token tok) {
++        if (seq_id < 0 || (size_t) seq_id >= seqs.size() || tok == LLAMA_TOKEN_NULL) {
++            return;
++        }
++        auto & st = seqs[seq_id];
++        const std::string piece = common_token_to_piece(ctx_dft, tok, true);
++        st.tail += piece;
++        update_phase_from_tail(st);
++        k31_set_seq_think_phase((int) seq_id, st.phase == 0 ? 1 : 0);
++
++        if (st.loop_alarm_tripped && st.loop_trips < 2 && st.recovery_left > 0) {
++            if (--st.recovery_left == 0) {
++                st.loop_alarm_tripped = false;
++                st.committed_window.clear();
++                write_loop_alarm(0);
++            }
++        }
++        if (!piece.empty()) {
++            st.committed_window += piece;
++            if (st.committed_window.size() > 4096) {
++                st.committed_window.erase(0, st.committed_window.size() - 3072);
++            }
++            if (!st.loop_alarm_tripped && st.committed_window.size() >= 192) {
++                const std::string needle = st.committed_window.substr(st.committed_window.size() - 48);
++                int occ = 0;
++                size_t pos = 0;
++                while ((pos = st.committed_window.find(needle, pos)) != std::string::npos) {
++                    occ++;
++                    pos += 48;
++                }
++                if (occ >= 3) {
++                    st.loop_alarm_tripped = true;
++                    st.loop_trips++;
++                    st.recovery_left = (st.loop_trips >= 2) ? 0u : 64u;
++                    const int stage = (st.loop_trips >= 2) ? 2 : 1;
++                    write_loop_alarm(stage);
++                    LOG_INF("[K31-LoopGuard] Stage %d tripped exact-616E fallback on seq %d (phase=%s) after 3x non-overlapping 48B repetition\n",
++                            stage, (int) seq_id, st.phase == 0 ? "think" : "answer");
++                }
++            }
++        }
++    }
++
++    void sync_from_prompt(llama_seq_id seq_id, llama_context * ctx_dft, const llama_tokens * prompt, llama_token id_last) {
++        if (seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        auto & st = seqs[seq_id];
++        if (prompt && prompt->size() > st.synced_prompt_len) {
++            for (size_t i = st.synced_prompt_len; i < prompt->size(); ++i) {
++                feed_token(seq_id, ctx_dft, (*prompt)[i]);
++            }
++            st.synced_prompt_len = prompt->size();
++        }
++        feed_token(seq_id, ctx_dft, id_last);
++        if (prompt) {
++            st.synced_prompt_len = prompt->size() + 1;
++        }
++    }
++
++    void on_begin(llama_seq_id seq_id, llama_context * ctx_dft, const llama_tokens & prompt) {
++        pending_meas = pending_meas_state{};
++        if (seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        auto & st             = seqs[seq_id];
++        st.req_epoch++;
++        st.phase              = 1; // default to ANSWER unless prompt opens think block
++        st.used_xml_think     = false;
++        st.synced_prompt_len  = prompt.size();
++        st.tail.clear();
++        st.committed_window.clear();
++        st.loop_alarm_tripped = false;
++        st.loop_trips         = 0;
++        st.recovery_left      = 0;
++        write_loop_alarm(0);
++        st.pending_draft.clear();
++        st.step_armed         = false;
++        st.last_full_accept   = false;
++        const size_t start = prompt.size() > 24 ? (prompt.size() - 24) : 0;
++        for (size_t i = start; i < prompt.size(); ++i) {
++            st.tail += common_token_to_piece(ctx_dft, prompt[i], true);
++        }
++        update_phase_from_tail(st);
++        k31_set_seq_think_phase((int) seq_id, st.phase == 0 ? 1 : 0);
++        k31_set_prompt_think_hint(st.phase == 0 ? 1 : 0, st.used_xml_think ? 1 : 0);
++    }
++
++    void on_draft_batch_start(int n_active_seqs) {
++        const int64_t now_us = ggml_time_us();
++        if (pending_meas.valid && pending_meas.accepted &&
++            pending_meas.n_act_seqs == 1 && n_active_seqs == 1 &&
++            pending_meas.seq_id >= 0 && (size_t) pending_meas.seq_id < seqs.size() &&
++            seqs[pending_meas.seq_id].req_epoch == pending_meas.req_epoch &&
++            pending_meas.bucket >= 0 && pending_meas.bucket <= 3 &&
++            pending_meas.t_start_us > 0) {
++            const int64_t dt_us = now_us - pending_meas.t_start_us;
++            if (dt_us >= 20000 && dt_us <= 600000) {
++                static constexpr float k_rel[4] = { 0.74f, 0.78f, 0.89f, 1.00f };
++                const int p = pending_meas.phase;
++                const int b = pending_meas.bucket;
++                // Skip raw_seen == 0 per (phase, bucket) so first-time CUDA Graph capture never poisons EWMA!
++                if (raw_seen[p][b]++ > 0) {
++                    const float alpha = (step_obs[p][b] < 4) ? 0.35f : 0.12f;
++                    step_us_ewma[p][b] = (1.0f - alpha) * step_us_ewma[p][b] + alpha * (float) dt_us;
++                    step_obs[p][b]++;
++                    for (int b2 = 0; b2 < 4; ++b2) {
++                        if (step_obs[p][b2] == 0) {
++                            step_us_ewma[p][b2] = step_us_ewma[p][b] * (k_rel[b2] / k_rel[b]);
++                        }
++                    }
++                    // Enforce monotonic step cost across {0, 2, 4, 6}
++                    for (int b2 = 1; b2 < 4; ++b2) {
++                        step_us_ewma[p][b2] = std::max(step_us_ewma[p][b2], step_us_ewma[p][b2 - 1] * 1.02f);
++                    }
++                }
++            }
++        }
++        pending_meas = pending_meas_state{};
++        pending_meas.n_act_seqs = n_active_seqs;
++        pending_meas.t_start_us = now_us;
++    }
++
++    size_t choose_even_k(llama_seq_id seq_id, size_t max_even_k, const float * slot_confs, size_t n_avail, float zero_floor) {
++        const size_t cap_k = std::min<size_t>(6, std::min(max_even_k, n_avail) & ~size_t(1));
++        if (cap_k < 2 || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return 0;
++        }
++        auto & st = seqs[seq_id];
++        const int p = st.phase;
++        st.pending_phase = p;
++        if (slot_confs && slot_confs[0] < zero_floor) {
++            st.step_armed = false;
++            return 0;
++        }
++
++        float cum_c[6] = {0};
++        float q[6]     = {0};
++        float run_c    = 1.0f;
++        for (size_t j = 0; j < cap_k; ++j) {
++            if (slot_confs) {
++                const float cj = std::clamp(slot_confs[j], 1e-4f, 1.0f);
++                run_c *= cj;
++                cum_c[j] = run_c;
++            } else {
++                cum_c[j] = cum_conf_ewma[p][j];
++            }
++            const float rel = std::clamp(cum_c[j] / std::max(0.03f, cum_conf_ewma[p][j]), 0.25f, 1.85f);
++            float qj = std::clamp(surv_ewma[p][j] * (0.50f + 0.50f * rel), 0.01f, 0.99f);
++            if (j > 0 && qj > q[j - 1]) {
++                qj = q[j - 1];
++            }
++            q[j] = qj;
++        }
++
++        size_t best_k    = cap_k;
++        float  best_rate = -1.0f;
++        const uint64_t s_idx = ++phase_steps[p];
++        if (s_idx <= 6 && cap_k >= 6) {
++            // 6-step initial round-robin hardware calibration across {6, 4, 2} per phase
++            static constexpr size_t k_calib[6] = { 6, 4, 2, 6, 4, 2 };
++            best_k = std::min(cap_k, k_calib[(s_idx - 1) % 6]);
++        } else {
++            for (size_t k = 2; k <= cap_k; k += 2) {
++                float exp_emit = 1.0f;
++                for (size_t j = 0; j < k; ++j) {
++                    exp_emit += q[j];
++                }
++                const float rate = exp_emit / std::max(10000.0f, step_us_ewma[p][k / 2]);
++                if (rate >= best_rate) {
++                    best_rate = rate;
++                    best_k    = k;
++                }
++            }
++            if (p != 0 && best_k < cap_k && (st.last_full_accept || (s_idx % 16) == 0)) {
++                best_k = std::min(cap_k, best_k + 2);
++            }
++        }
++
++        for (size_t j = 0; j < best_k; ++j) {
++            st.pending_cum_c[j] = cum_c[j];
++        }
++        st.step_armed = true;
++        return best_k;
++    }
++
++    void record_draft_tokens(llama_seq_id seq_id, const llama_tokens & toks) {
++        if (seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        auto & st = seqs[seq_id];
++        st.pending_draft = toks;
++        const size_t actual_k = toks.size();
++        const int    p        = st.pending_phase;
++        if (actual_k == 0 || actual_k == 2 || actual_k == 4 || actual_k == 6) {
++            bucket_picks[p][actual_k / 2]++;
++            if (pending_meas.n_act_seqs == 1 && !pending_meas.valid) {
++                pending_meas.valid     = true;
++                pending_meas.accepted  = false;
++                pending_meas.seq_id    = seq_id;
++                pending_meas.req_epoch = st.req_epoch;
++                pending_meas.phase     = p;
++                pending_meas.bucket    = (int) (actual_k / 2);
++            }
++        } else {
++            pending_meas.valid = false;
++        }
++        if (actual_k < 2) {
++            st.step_armed = false;
++        }
++    }
++
++    void on_accept(llama_seq_id seq_id, llama_context * ctx_dft, uint16_t n_accepted) {
++        if (seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        auto & st = seqs[seq_id];
++        const size_t d_k = st.pending_draft.size();
++        const size_t acc = std::min<size_t>(n_accepted, d_k);
++        for (size_t j = 0; j < acc; ++j) {
++            feed_token(seq_id, ctx_dft, st.pending_draft[j]);
++        }
++        st.synced_prompt_len += acc;
++        if (st.step_armed && (d_k == 2 || d_k == 4 || d_k == 6)) {
++            const int p = st.pending_phase;
++            static constexpr float alpha_s = 0.08f;
++            for (size_t j = 0; j < d_k; ++j) {
++                const float hit = (j < (size_t) n_accepted) ? 1.0f : 0.0f;
++                surv_ewma[p][j]     = (1.0f - alpha_s) * surv_ewma[p][j]     + alpha_s * hit;
++                cum_conf_ewma[p][j] = (1.0f - alpha_s) * cum_conf_ewma[p][j] + alpha_s * st.pending_cum_c[j];
++                if (j > 0 && surv_ewma[p][j] > surv_ewma[p][j - 1]) {
++                    surv_ewma[p][j] = surv_ewma[p][j - 1];
++                }
++            }
++            if (pending_meas.valid && pending_meas.n_act_seqs == 1 &&
++                pending_meas.seq_id == seq_id && pending_meas.req_epoch == st.req_epoch &&
++                pending_meas.bucket == (int) (d_k / 2)) {
++                pending_meas.accepted = true;
++            } else {
++                pending_meas.valid = false;
++            }
++        } else {
++            pending_meas.valid = false;
++        }
++        st.last_full_accept = (d_k >= 2 && (size_t) n_accepted >= d_k);
++        st.step_armed = false;
++        st.pending_draft.clear();
++    }
++};
++
+ // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
+ struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
+     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
+     bool sample_from_anchor = true;
++    bool has_conf_head      = true;
++    k31_phase_adapt_ctrl phase_ctrl;
+ 
+     // the Markov head reads the context state of the last committed token (Inkling2 f_rnn)
+     // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
+@@ -1412,15 +1806,20 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+             draw_seed.assign(n_seq, -1);
+         }
+ 
+-        if (this->params.p_min > 0.0f) {
++        {
+             char buf[16] = {};
+-            const bool has_conf =
++            has_conf_head =
+                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
+                 std::strcmp(buf, "true") == 0;
+-            if (!has_conf) {
++            if (this->params.p_min > 0.0f && !has_conf_head) {
+                 throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
+             }
+         }
++        if (!has_markov_context) {
++            draw_rng.resize(n_seq);
++            draw_seed.assign(n_seq, -1);
++        }
++        phase_ctrl.init_seqs(n_seq);
+ 
+         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
+                 sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
+@@ -1467,14 +1866,21 @@ protected:
+ 
+ public:
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+-        // the markov context draws: reseed per request rather than per round, or two identical requests differ
+-        if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++        // reseed per request rather than per round, so identical seeded requests remain deterministic
++        if (seq_id >= 0 && seq_id < (llama_seq_id) draw_seed.size()) {
+             draw_seed[seq_id] = -1;
+         }
++        phase_ctrl.on_begin(seq_id, params.ctx_dft, prompt);
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+     }
+ 
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (!is_other) {
++            phase_ctrl.on_accept(seq_id, params.ctx_dft, n_accepted);
++        }
++    }
++
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
+@@ -1500,8 +1906,13 @@ public:
+                 continue;
+             }
+ 
+-            // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
+-            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
++            // WP4-S4: Automatically enable DSpark's GPU Markov draws + lossless rejection sampling whenever temp > 0,
++            // while keeping temp <= 0 on the fast GPU greedy path (K31-002).
++            static const bool auto_prob_temp = []() {
++                const char * s = std::getenv("LLAMA_DSPARK_AUTO_PROB_TEMP");
++                return s ? (std::atoi(s) != 0) : true;
++            }();
++            sampled[seq_id] = has_markov_context && (params.probabilistic || auto_prob_temp) && dp.result_q && dp.temp > 0.0f;
+             if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
+                 draw_seed[seq_id] = dp.seed;
+                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
+@@ -1548,6 +1959,17 @@ public:
+             return;
+         }
+ 
++        {
++            int n_act_seqs = 0;
++            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++                if (i_block_beg[s] >= 0) {
++                    n_act_seqs++;
++                    phase_ctrl.sync_from_prompt(s, ctx_dft, dparams[s].prompt, dparams[s].id_last);
++                }
++            }
++            phase_ctrl.on_draft_batch_start(n_act_seqs);
++        }
++
+         // decode all sequence's noise block in a single batch
+         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+         if (ret != 0) {
+@@ -1571,13 +1993,87 @@ public:
+             // bonus-anchor drafts read the mask positions only, like DFlash
+             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+ 
++            // DSpark + v10 Phase-Aware Adaptive 4-Bucket D-cut ({0, 2, 4, 6} -> n_tok in {1, 3, 5, 7} for 100% CUDA Graph hits!):
++            float eff_p_min = params.p_min;
++            static const float env_cum_min = []() {
++                const char * s = std::getenv("LLAMA_DSPARK_CUM_P_MIN");
++                return s ? std::strtof(s, nullptr) : 0.045f;
++            }();
++            static const float env_moe_cost = []() {
++                const char * s = std::getenv("LLAMA_DSPARK_MOE_COST_RATIO");
++                return s ? std::strtof(s, nullptr) : 0.085f;
++            }();
++            float dcut_cum_min   = env_cum_min;
++            float dcut_moe_cost  = env_moe_cost;
++            static const size_t env_think_max_k = []() -> size_t {
++                const char * s = std::getenv("LLAMA_DSPARK_THINK_MAX_K");
++                const int v = s ? std::atoi(s) : 2; // WP4-S4: cap <think> draft k <= 2 (verify batch <= 3) to stop wasted cold MoE reads
++                return v >= 6 ? 6 : (v >= 4 ? 4 : (v >= 2 ? 2 : 0));
++            }();
++            size_t live_think_max_k = env_think_max_k;
++            int   use_phase_ctrl = k31_phase_adapt_ctrl::env_default_enabled() ? 1 : 0;
++            if (FILE * kfp = std::fopen("/dev/shm/k31_dspark_knobs", "r")) {
++                float kp = eff_p_min, kc = dcut_cum_min, km = dcut_moe_cost, kd = 0.0f;
++                int   ka = use_phase_ctrl, kt = (int) env_think_max_k, kn = -1;
++                const int nf = std::fscanf(kfp, "%f %f %f %d %f %d %d", &kp, &kc, &km, &ka, &kd, &kt, &kn);
++                if (nf >= 1) { eff_p_min = kp; }
++                if (nf >= 2) { dcut_cum_min = kc; }
++                if (nf >= 3) { dcut_moe_cost = km; }
++                if (nf >= 4) { use_phase_ctrl = (ka != 0) ? 1 : 0; }
++                if (nf >= 6) { live_think_max_k = kt >= 6 ? 6 : (kt >= 4 ? 4 : (kt >= 2 ? 2 : 0)); }
++                if (nf >= 7) { g_k31_live_ngram_skip_think.store(kn != 0 ? 1 : 0, std::memory_order_relaxed); }
++                else         { g_k31_live_ngram_skip_think.store(-1, std::memory_order_relaxed); }
++                std::fclose(kfp);
++            }
++            auto clamp_even_bucket = [&](size_t sz) -> size_t {
++                if (sz >= 6) return 6;
++                if (sz >= 4) return 4;
++                if (sz >= 2) return 2;
++                return 0; // Strictly <= 4 shapes {0, 2, 4, 6} -> n_tok in {1, 3, 5, 7} under ALL settings!
++            };
++            const size_t n_avail_slots = (n_block_tokens > i_draft_beg) ? (size_t) (n_block_tokens - i_draft_beg) : 0;
++            const bool   seq_in_think  = (seq_id >= 0 && (size_t) seq_id < phase_ctrl.seqs.size())
++                ? (phase_ctrl.seqs[seq_id].phase == 0)
++                : (k31_is_seq_in_think((int) seq_id) != 0);
++            const bool   loop_active   = k31_is_loop_alarm_active() != 0 ||
++                (seq_id >= 0 && (size_t) seq_id < phase_ctrl.seqs.size() && phase_ctrl.seqs[seq_id].loop_alarm_tripped);
++            const size_t max_even_k    = loop_active
++                ? size_t(0)
++                : std::min(clamp_even_bucket(n_avail_slots), seq_in_think ? live_think_max_k : size_t(6));
++
+             if (sampled[seq_id]) {
+                 // the tokens the graph drew, and the distribution q each one was drawn from
+                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+-                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
++                size_t target_k = max_even_k;
++                if (use_phase_ctrl && max_even_k >= 2) {
++                    float slot_p[6] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
++                    for (size_t s = 0; s < max_even_k; ++s) {
++                        const float * r = draws + (size_t) (beg + i_draft_beg + (int32_t) s) * n_embd_dec;
++                        const int32_t nc = (int32_t) r[1];
++                        slot_p[s] = nc > 0 ? r[2 + nc] : 1.0f;
++                    }
++                    target_k = phase_ctrl.choose_even_k(seq_id, max_even_k, slot_p, n_avail_slots, std::min(eff_p_min > 0.0f ? eff_p_min : 0.02f, 0.05f));
++                }
++                float s_cum = 1.0f;
++                float s_exp_acc = 1.0f;
++                const int32_t i_draft_lim = std::min<int32_t>(n_block_tokens, i_draft_beg + (int32_t) (use_phase_ctrl ? target_k : max_even_k));
++                for (int32_t i = i_draft_beg; i < i_draft_lim; ++i) {
++                    const int32_t draft_step = i - i_draft_beg;
+                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
+                     const int32_t n_cand = (int32_t) row[1];
++                    const float p_top = n_cand > 0 ? row[2 + n_cand] : 1.0f;
++                    if (!use_phase_ctrl && eff_p_min > 0.0f) {
++                        const float next_cum = s_cum * p_top;
++                        const float cur_eff  = s_exp_acc / (1.0f + (float) draft_step * dcut_moe_cost);
++                        const float next_eff = (s_exp_acc + next_cum) / (1.0f + (float) (draft_step + 1) * dcut_moe_cost);
++                        if ((draft_step % 2) == 0 &&
++                            (p_top < eff_p_min || (draft_step >= 2 && (next_cum < dcut_cum_min || next_eff < cur_eff)))) {
++                            break;
++                        }
++                        s_cum = next_cum;
++                        s_exp_acc += next_cum;
++                    }
+ 
+                     auto & q = dp.result_q->emplace_back();
+                     q.reserve(n_cand);
+@@ -1587,42 +2083,150 @@ public:
+                     }
+                     result.push_back((llama_token) row[0]);
+                 }
+-                if (result.size() < (size_t) params.n_min) {
++                const size_t qsz = clamp_even_bucket(result.size());
++                if (qsz < (size_t) params.n_min) {
+                     result.clear();
+                     dp.result_q->clear();
++                } else if (qsz < result.size()) {
++                    result.resize(qsz);
++                    dp.result_q->resize(qsz);
+                 }
++                phase_ctrl.record_draft_tokens(seq_id, result);
+                 continue;
+             }
+ 
+-            // DSpark: read from the first draft slot, truncate below the confidence threshold
+-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+-            for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+-                const int32_t idx = beg + i;
+-
+-                if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+-                    break;
++            const bool use_dspark_greedy = (this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
++            const float * conf = ((eff_p_min > 0.0f || use_phase_ctrl) && has_conf_head)
++                ? llama_get_embeddings_nextn(ctx_dft)
++                : nullptr;
++            size_t target_k = max_even_k;
++            if (use_phase_ctrl && max_even_k >= 2) {
++                float slot_c[6] = { 0 };
++                const float * slot_ptr = nullptr;
++                if (conf) {
++                    bool ok_c = true;
++                    for (size_t s = 0; s < max_even_k; ++s) {
++                        const float c_val = conf[(size_t) (beg + i_draft_beg + (int32_t) s) * n_embd_dec];
++                        if (!std::isfinite(c_val) || c_val < 0.0f || c_val > 1.001f) {
++                            ok_c = false;
++                            break;
++                        }
++                        slot_c[s] = c_val;
++                    }
++                    if (ok_c) {
++                        slot_ptr = slot_c;
++                    }
+                 }
++                const float zero_flr = (eff_p_min > 0.0f && eff_p_min <= 0.10f) ? eff_p_min : 0.02f;
++                target_k = phase_ctrl.choose_even_k(seq_id, max_even_k, slot_ptr, n_avail_slots, zero_flr);
++            }
+ 
+-                common_sampler_sample(smpl, ctx_dft, idx, true);
++            static const bool auto_prob_non_rnn = []() {
++                const char * s = std::getenv("LLAMA_DSPARK_AUTO_PROB_TEMP");
++                return s ? (std::atoi(s) != 0) : true;
++            }();
++            const bool use_gpu_topk_prob = (this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) &&
++                (this->params.probabilistic || auto_prob_non_rnn) && dp.result_q && dp.temp > 0.0f;
++            if (use_gpu_topk_prob && seq_id >= 0 && seq_id < (llama_seq_id) draw_seed.size() && draw_seed[seq_id] != dp.seed) {
++                draw_seed[seq_id] = dp.seed;
++                draw_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
++            }
+ 
+-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
++            float cum_prob = 1.0f;
++            float exp_accepted = 1.0f; // bonus/anchor token
++            const int32_t i_draft_lim = std::min<int32_t>(n_block_tokens, i_draft_beg + (int32_t) (use_phase_ctrl ? target_k : max_even_k));
++            for (int32_t i = i_draft_beg; i < i_draft_lim; ++i) {
++                const int32_t idx = beg + i;
++                const int32_t draft_step = i - i_draft_beg;
++
++                if (!use_phase_ctrl && conf && eff_p_min > 0.0f) {
++                    const float p_slot = conf[(size_t) idx * n_embd_dec];
++                    const float next_cum = cum_prob * p_slot;
++                    const float cur_eff  = exp_accepted / (1.0f + (float) draft_step * dcut_moe_cost);
++                    const float next_eff = (exp_accepted + next_cum) / (1.0f + (float) (draft_step + 1) * dcut_moe_cost);
++                    if ((draft_step % 2) == 0 &&
++                        (p_slot < eff_p_min || (draft_step >= 2 && (next_cum < dcut_cum_min || next_eff < cur_eff)))) {
++                        break;
++                    }
++                    cum_prob = next_cum;
++                    exp_accepted += next_cum;
++                }
+ 
+-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+-                    LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                if (use_gpu_topk_prob) {
++                    llama_synchronize(ctx_dft);
++                    const float *       s_logits = llama_get_sampled_logits_ith(ctx_dft, idx);
++                    const llama_token * s_ids    = llama_get_sampled_candidates_ith(ctx_dft, idx);
++                    const uint32_t      s_cnt    = (s_logits && s_ids) ? llama_get_sampled_logits_count_ith(ctx_dft, idx) : 0;
++                    if (s_cnt > 0 && s_cnt <= 32) {
++                        const float inv_t = 1.0f / std::max(dp.temp, 1e-5f);
++                        float max_l = s_logits[0];
++                        for (uint32_t k = 1; k < s_cnt; ++k) {
++                            if (s_logits[k] > max_l) max_l = s_logits[k];
++                        }
++                        auto & q = dp.result_q->emplace_back();
++                        q.resize(s_cnt);
++                        double p_sum = 0.0;
++                        for (uint32_t k = 0; k < s_cnt; ++k) {
++                            const float w = std::exp((s_logits[k] - max_l) * inv_t);
++                            q[k] = { s_ids[k], s_logits[k], w };
++                            p_sum += (double) w;
++                        }
++                        const float inv_sum = p_sum > 0.0 ? (float) (1.0 / p_sum) : (1.0f / (float) s_cnt);
++                        for (uint32_t k = 0; k < s_cnt; ++k) {
++                            q[k].p = p_sum > 0.0 ? (q[k].p * inv_sum) : inv_sum;
++                        }
++                        float u = (float) std::uniform_real_distribution<double>(0.0, 1.0)(draw_rng[seq_id]);
++                        llama_token picked = q.back().id;
++                        for (uint32_t k = 0; k < s_cnt; ++k) {
++                            u -= q[k].p;
++                            if (u <= 0.0f) {
++                                picked = q[k].id;
++                                break;
++                            }
++                        }
++                        common_sampler_accept(smpl, picked, true);
++                        result.push_back(picked);
++                        continue;
++                    }
+                 }
+ 
+-                const llama_token id = cur_p->data[0].id;
++                const llama_token sampled_id = common_sampler_sample(smpl, ctx_dft, idx, true);
++                llama_token id = sampled_id;
++                if (!use_dspark_greedy) {
++                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
++                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
++                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
++                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                    }
++                    id = cur_p->data[0].id;
++                }
+ 
+                 common_sampler_accept(smpl, id, true);
+ 
+                 result.push_back(id);
++                if (use_gpu_topk_prob || (dp.result_q && !dp.result_q->empty())) {
++                    // Always append one fallback distribution per token in probabilistic mode so result_q stays 1:1 aligned
++                    dp.result_q->push_back({ { id, 0.0f, 1.0f } });
++                }
+             }
+ 
+-            if (result.size() < (size_t) params.n_min) {
++            if (dp.result_q && !dp.result_q->empty()) {
++                GGML_ASSERT(dp.result_q->size() == result.size());
++            }
++
++            const size_t qsz = clamp_even_bucket(result.size());
++            if (qsz < (size_t) params.n_min) {
+                 result.clear();
++                if (dp.result_q) dp.result_q->clear();
++            } else if (qsz < result.size()) {
++                result.resize(qsz);
++                if (dp.result_q && !dp.result_q->empty()) dp.result_q->resize(qsz);
++            }
++            if (dp.result_q && !dp.result_q->empty()) {
++                GGML_ASSERT(dp.result_q->size() == result.size());
+             }
++            phase_ctrl.record_draft_tokens(seq_id, result);
+         }
+     }
+ };
+@@ -2644,6 +3248,34 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+ 
+         const size_t n = mod.get_n();
+ 
++        // WP4-S4: Gate ngram-mod OFF during <think> (and during LoopGuard alarms) while advancing sinfo.i_last
++        // so chain-of-thought monologue never pollutes the code/prompt n-gram modulo table!
++        static const bool env_skip_think_ngram = []() {
++            const char * s = std::getenv("LLAMA_NGRAM_SKIP_THINK");
++            return s ? (std::atoi(s) != 0) : true;
++        }();
++        int live_skip = g_k31_live_ngram_skip_think.load(std::memory_order_relaxed);
++        if (FILE * nkfp = std::fopen("/dev/shm/k31_dspark_knobs", "r")) {
++            float kp = 0.0f, kc = 0.0f, km = 0.0f, kd = 0.0f;
++            int   ka = 0, kt = 2, kn = -1;
++            const int nr = std::fscanf(nkfp, "%f %f %f %d %f %d %d", &kp, &kc, &km, &ka, &kd, &kt, &kn);
++            if (nr >= 7) {
++                live_skip = (kn != 0) ? 1 : 0;
++                g_k31_live_ngram_skip_think.store(live_skip, std::memory_order_relaxed);
++            } else if (nr >= 1) {
++                live_skip = -1;
++                g_k31_live_ngram_skip_think.store(-1, std::memory_order_relaxed);
++            }
++            std::fclose(nkfp);
++        }
++        const bool skip_think_ngram = (live_skip >= 0) ? (live_skip != 0) : env_skip_think_ngram;
++        if (k31_is_loop_alarm_active() != 0 || (skip_think_ngram && k31_is_seq_in_think((int) seq_id) != 0)) {
++            sinfo.i_last = (cur_len > n) ? (cur_len - n) : 0;
++            result.clear();
++            sinfo.n_draft_last = 0;
++            return;
++        }
++
+         // add new ngrams in chunks
+         if (sinfo.i_last + 32 < cur_len) {
+             for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
+@@ -2673,12 +3305,33 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+             result[n + i] = token;
+         }
+ 
++        if (k31_is_loop_alarm_active()) {
++            result.clear();
++            sinfo.n_draft_last = 0;
++            return;
++        }
++
+         // only return the m tokens that were drafted
+         for (size_t i = 0; n + i < result.size(); ++i) {
+             result[i] = result[n + i];
+         }
+         result.resize(result.size() - n);
+ 
++        // v11: Clamp ngram-mod draft length to {0, 2, 4, 6} -> verify batch n_tok in {1, 3, 5, 7}
++        // so composite `--spec-type ngram-mod,draft-dspark` hits 100% of the 4-slot CUDA Graph ring!
++        static const bool clamp_even6 = []() {
++            const char * s = std::getenv("LLAMA_NGRAM_CLAMP_EVEN6");
++            return s ? (std::atoi(s) != 0) : true;
++        }();
++        if (clamp_even6) {
++            const size_t qsz = result.size() >= 6 ? 6 : (result.size() >= 4 ? 4 : (result.size() >= 2 ? 2 : 0));
++            if (qsz < (size_t) params.n_min) {
++                result.clear();
++            } else if (qsz < result.size()) {
++                result.resize(qsz);
++            }
++        }
++
+         // store length of drafted n-gram for later acceptance analysis
+         sinfo.n_draft_last = result.size();
+     }
+@@ -2877,6 +3530,57 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+     }
+ };
+ 
++struct k31_spec_step_prof {
++    bool                  batch_armed        = false;
++    int64_t               t_draft_done_us    = 0;
++    int64_t               last_batch_dft_us  = 0;
++    int64_t               acc_tgt_us         = 0;
++    int64_t               acc_inj_us         = 0;
++    int64_t               acc_dft_us         = 0;
++    uint64_t              win_batches        = 0;
++    uint64_t              tot_batches        = 0;
++    uint64_t              win_drafted        = 0;
++    uint64_t              win_accepted       = 0;
++    uint64_t              win_emitted        = 0;
++    uint32_t              pending_seqs       = 0;
++    std::vector<uint32_t> seq_drafted;
++    uint64_t              pos_try[16]        = {0};
++    uint64_t              pos_acc[16]        = {0};
++
++    static bool enabled() {
++        static const bool en = []() {
++            const char * s = std::getenv("LLAMA_SPEC_PROF");
++            return s ? (std::atoi(s) != 0) : false; // Opt-in diagnostic (0 overhead during qualification)
++        }();
++        return en;
++    }
++
++    void clear_pending(size_t n_seq) {
++        if (seq_drafted.size() != n_seq) {
++            seq_drafted.assign(n_seq, 0u);
++        } else {
++            std::fill(seq_drafted.begin(), seq_drafted.end(), 0u);
++        }
++        batch_armed       = false;
++        t_draft_done_us   = 0;
++        last_batch_dft_us = 0;
++        pending_seqs      = 0;
++    }
++
++    void reset_seq(llama_seq_id seq_id) {
++        if (seq_id >= 0 && (size_t) seq_id < seq_drafted.size() && seq_drafted[seq_id] > 0) {
++            seq_drafted[seq_id] = 0;
++            if (pending_seqs > 0) {
++                pending_seqs--;
++            }
++            if (pending_seqs == 0) {
++                batch_armed     = false;
++                t_draft_done_us = 0;
++            }
++        }
++    }
++};
++
+ struct common_speculative {
+     common_speculative_draft_params_vec dparams;
+ 
+@@ -2887,6 +3591,8 @@ struct common_speculative {
+     std::vector<common_speculative_impl *> impl_last;
+ 
+     std::vector<double> synth_probs;
++
++    k31_spec_step_prof prof = {};
+ };
+ 
+ static common_ngram_map get_common_ngram_map(
+@@ -3540,6 +4246,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+         return;
+     }
+ 
++    if (k31_spec_step_prof::enabled()) {
++        spec->prof.reset_seq(seq_id);
++    }
++
+     for (auto & impl : spec->impls) {
+         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
+         impl->begin(seq_id, prompt);
+@@ -3554,10 +4264,41 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+         return result;
+     }
+ 
++    const bool prof_step = k31_spec_step_prof::enabled() && spec->prof.batch_armed && batch.size() > 0;
++    int64_t t0 = 0;
++    if (prof_step) {
++        spec->prof.batch_armed = false; // Disarm immediately so multi-chunk process() calls never double-count!
++        for (auto & impl : spec->impls) {
++            if (auto * df = dynamic_cast<common_speculative_impl_draft_dflash *>(impl.get())) {
++                if (df->params.ctx_tgt) {
++                    llama_synchronize(df->params.ctx_tgt);
++                }
++                break;
++            }
++        }
++        t0 = ggml_time_us();
++        spec->prof.acc_tgt_us += (t0 - spec->prof.t_draft_done_us);
++        spec->prof.acc_dft_us += spec->prof.last_batch_dft_us;
++        spec->prof.win_batches++;
++        spec->prof.tot_batches++;
++    }
++
+     for (auto & impl : spec->impls) {
+         result = result && impl->process(batch);
+     }
+ 
++    if (prof_step) {
++        for (auto & impl : spec->impls) {
++            if (auto * df = dynamic_cast<common_speculative_impl_draft_dflash *>(impl.get())) {
++                if (df->params.ctx_dft) {
++                    llama_synchronize(df->params.ctx_dft);
++                }
++                break;
++            }
++        }
++        spec->prof.acc_inj_us += (ggml_time_us() - t0);
++    }
++
+     return result;
+ }
+ 
+@@ -3567,6 +4308,10 @@ void common_speculative_draft(common_speculative * spec) {
+     }
+ 
+     auto & dparams = spec->dparams;
++    if (k31_spec_step_prof::enabled()) {
++        spec->prof.clear_pending(dparams.size());
++    }
++    int64_t batch_dft_us = 0;
+ 
+     {
+         int n_drafting = 0;
+@@ -3586,9 +4331,18 @@ void common_speculative_draft(common_speculative * spec) {
+ 
+     for (auto & impl : spec->impls) {
+         {
++            const int64_t td0 = k31_spec_step_prof::enabled() ? ggml_time_us() : 0;
+             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+             impl->draft(dparams);
+             impl->n_call_draft++;
++            if (td0 > 0) {
++                if (auto * df = dynamic_cast<common_speculative_impl_draft_dflash *>(impl.get())) {
++                    if (df->params.ctx_dft) {
++                        llama_synchronize(df->params.ctx_dft);
++                    }
++                }
++                batch_dft_us += (ggml_time_us() - td0);
++            }
+         }
+ 
+         int n_drafting = 0;
+@@ -3608,12 +4362,15 @@ void common_speculative_draft(common_speculative * spec) {
+ 
+                 if (dp.n_max > 0) {
+                     if (!result.empty() && (int) result.size() > dp.n_max) {
+-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
+-                        result.resize(dp.n_max);
++                        // K31-004: Preserve even draft buckets {0, 2, 4, 6} -> verify batch {1, 3, 5, 7}
++                        // even when slot.n_remaining() clamps dp.n_max near max_tokens / n_ctx!
++                        const int even_n_max = dp.n_max >= 6 ? 6 : (dp.n_max >= 4 ? 4 : (dp.n_max >= 2 ? 2 : 0));
++                        SPC_DBG("truncating draft to %d tokens (even-clamped from %d)\n", even_n_max, dp.n_max);
++                        result.resize((size_t) even_n_max);
+ 
+                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
+                         if (dp.result_q && !dp.result_q->empty()) {
+-                            dp.result_q->resize(dp.n_max);
++                            dp.result_q->resize((size_t) even_n_max);
+                         }
+                     }
+                 }
+@@ -3649,6 +4406,23 @@ void common_speculative_draft(common_speculative * spec) {
+             dp.drafting = false;
+         }
+     }
++
++    if (k31_spec_step_prof::enabled()) {
++        uint32_t active_seqs = 0;
++        for (llama_seq_id s = 0; s < (llama_seq_id) dparams.size(); ++s) {
++            const auto & dp = dparams[s];
++            if (dp.result && !dp.result->empty()) {
++                spec->prof.seq_drafted[s] = (uint32_t) dp.result->size();
++                active_seqs++;
++            }
++        }
++        if (active_seqs > 0) {
++            spec->prof.pending_seqs      = active_seqs;
++            spec->prof.last_batch_dft_us = batch_dft_us;
++            spec->prof.t_draft_done_us   = ggml_time_us();
++            spec->prof.batch_armed       = true;
++        }
++    }
+ }
+ 
+ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+@@ -3685,6 +4459,66 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+             impl_other->accept(seq_id, n_accepted, true);
+         }
+     }
++
++    if (k31_spec_step_prof::enabled() && seq_id >= 0 && (size_t) seq_id < spec->prof.seq_drafted.size()) {
++        const uint32_t d_seq = spec->prof.seq_drafted[seq_id];
++        if (d_seq > 0) {
++            spec->prof.seq_drafted[seq_id] = 0;
++            spec->prof.win_drafted  += d_seq;
++            spec->prof.win_accepted += n_accepted;
++            spec->prof.win_emitted  += (uint64_t) n_accepted + 1u;
++            for (uint32_t p = 0; p < d_seq && p < 16; ++p) {
++                spec->prof.pos_try[p]++;
++            }
++            for (uint16_t p = 0; p < n_accepted && p < 16; ++p) {
++                spec->prof.pos_acc[p]++;
++            }
++            if (spec->prof.pending_seqs > 0) {
++                spec->prof.pending_seqs--;
++            }
++            if (spec->prof.pending_seqs == 0 && spec->prof.win_batches >= 25) {
++                const double wb = (double) spec->prof.win_batches;
++                const double d_avg = (double) spec->prof.win_drafted / wb;
++                const double a_avg = (double) spec->prof.win_accepted / wb;
++                const double e_avg = (double) spec->prof.win_emitted / wb;
++                const double tgt_ms = (double) spec->prof.acc_tgt_us / (wb * 1000.0);
++                const double inj_ms = (double) spec->prof.acc_inj_us / (wb * 1000.0);
++                const double dft_ms = (double) spec->prof.acc_dft_us / (wb * 1000.0);
++                const double step_ms = tgt_ms + inj_ms + dft_ms;
++                char pos_buf[256] = {0};
++                int off = 0;
++                for (int p = 0; p < 7; ++p) {
++                    const uint64_t tr = spec->prof.pos_try[p];
++                    const uint64_t ac = spec->prof.pos_acc[p];
++                    off += std::snprintf(pos_buf + off, sizeof(pos_buf) - (size_t) off,
++                                         "%sp%d=%llu/%llu", p ? " " : "", p,
++                                         (unsigned long long) ac, (unsigned long long) tr);
++                    spec->prof.pos_try[p] = 0;
++                    spec->prof.pos_acc[p] = 0;
++                }
++                std::fprintf(stderr,
++                             "[K31-Spec-Prof] batches=%llu | emitted/batch=%.2f (acc=%.2f/%.2f) | gpu_phases=%.2f ms (tgt_plus_sched=%.2f, dft_inject=%.2f, dft_draft=%.2f) | %s\n",
++                             (unsigned long long) spec->prof.tot_batches,
++                             e_avg, a_avg, d_avg, step_ms, tgt_ms, inj_ms, dft_ms, pos_buf);
++                if (auto * ds = dynamic_cast<common_speculative_impl_draft_dspark *>(impl)) {
++                    const auto & pc = ds->phase_ctrl;
++                    std::fprintf(stderr,
++                                 "[K31-PhaseAdapt] think_k={0:%llu,2:%llu,4:%llu,6:%llu} step_ms={%.1f,%.1f,%.1f} surv0..2={%.2f,%.2f,%.2f} | "
++                                 "ans_k={0:%llu,2:%llu,4:%llu,6:%llu} step_ms={%.1f,%.1f,%.1f} surv0..2={%.2f,%.2f,%.2f}\n",
++                                 (unsigned long long) pc.bucket_picks[0][0], (unsigned long long) pc.bucket_picks[0][1],
++                                 (unsigned long long) pc.bucket_picks[0][2], (unsigned long long) pc.bucket_picks[0][3],
++                                 pc.step_us_ewma[0][1] * 1e-3, pc.step_us_ewma[0][2] * 1e-3, pc.step_us_ewma[0][3] * 1e-3,
++                                 pc.surv_ewma[0][0], pc.surv_ewma[0][1], pc.surv_ewma[0][2],
++                                 (unsigned long long) pc.bucket_picks[1][0], (unsigned long long) pc.bucket_picks[1][1],
++                                 (unsigned long long) pc.bucket_picks[1][2], (unsigned long long) pc.bucket_picks[1][3],
++                                 pc.step_us_ewma[1][1] * 1e-3, pc.step_us_ewma[1][2] * 1e-3, pc.step_us_ewma[1][3] * 1e-3,
++                                 pc.surv_ewma[1][0], pc.surv_ewma[1][1], pc.surv_ewma[1][2]);
++                }
++                spec->prof.acc_tgt_us = spec->prof.acc_inj_us = spec->prof.acc_dft_us = 0;
++                spec->prof.win_batches = spec->prof.win_drafted = spec->prof.win_accepted = spec->prof.win_emitted = 0;
++            }
++        }
++    }
+ }
+ 
+ // TODO: support the case of more than one speculative implementations having a state
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index a41682c..550708b 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1911,8 +1911,10 @@ void ggml_backend_meta_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_
+ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+     const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
+ 
++    // WP4-S6: Cap per-container compute tensor arena at 64K tensors (~23 MiB vs 368 MiB x 2N = ~2.9 GiB on TP4),
++    // giving >10x headroom over 93-layer Kimi-K3.1 (~6.1K nodes) without exhausting host RAM alongside 450 GiB pinned MoE.
+     const ggml_init_params params = {
+-        /*.mem_size   =*/ 1024*1024*ggml_tensor_overhead(), // FIXME
++        /*.mem_size   =*/ 64*1024*ggml_tensor_overhead(),
+         /*.mem_buffer =*/ nullptr,
+         /*.no_alloc   =*/ true,
+     };
+@@ -2028,8 +2030,16 @@ struct ggml_backend_meta_context {
+     size_t                      n_subgraphs   = 0;
+     uint64_t                    uid           = 0;
+ 
+-    void *                               comm_ctx       = nullptr;
+-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
++    using comm_map_custom3_fn = bool (*)(void * comm_ctx, ggml_backend_t * backends, size_t n_backends, ggml_tensor ** nodes);
++    struct subgraph_meta {
++        bool is_shared_custom3   = false;
++        bool ends_with_allreduce = false;
++    };
++
++    std::vector<subgraph_meta>           subgraph_metas;
++    void *                               comm_ctx         = nullptr;
++    ggml_backend_comm_allreduce_tensor_t comm_allreduce   = nullptr;
++    comm_map_custom3_fn                  comm_map_custom3 = nullptr;
+ 
+     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
+         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
+@@ -2050,11 +2060,14 @@ struct ggml_backend_meta_context {
+         name += ")";
+ 
+         if (n_devs > 1) {
++            ggml_backend_reg_t reg0 = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
+             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
+-                ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
++                reg0, "ggml_backend_comm_init");
+             if (comm_init != nullptr) {
+                 comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
+             }
++            comm_map_custom3 = (comm_map_custom3_fn) ggml_backend_reg_get_proc_address(
++                reg0, "ggml_backend_comm_map_custom3");
+         }
+         if (comm_ctx != nullptr) {
+             comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
+@@ -2215,10 +2228,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+ 
+     bool max_nnodes_raised = false;
+     if (cgraph->n_nodes > backend_ctx->max_nnodes) {
++        const size_t cap_subgraphs = std::max<size_t>(backend_ctx->max_subgraphs, 2 * (size_t) cgraph->n_nodes + 1);
++        if (backend_ctx->subgraph_metas.size() < cap_subgraphs) {
++            backend_ctx->subgraph_metas.resize(cap_subgraphs);
++        }
+         for (size_t j = 0; j < n_backends; j++) {
+             auto & bcj = backend_ctx->backend_configs[j];
+             bcj.nodes.resize(cgraph->n_nodes);
+-            bcj.cgraphs.resize(cgraph->n_nodes);
++            if (bcj.cgraphs.size() < cap_subgraphs) {
++                bcj.cgraphs.resize(cap_subgraphs);
++            }
+         }
+         backend_ctx->max_nnodes = cgraph->n_nodes;
+         max_nnodes_raised = true;
+@@ -2280,7 +2299,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                 auto skip_unrelated = [&]() {
+                     while (id + 1 < cgraph->n_nodes) {
+                         ggml_tensor * next = cgraph->nodes[id+1];
+-                        if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
++                        if (next->op == GGML_OP_MAP_CUSTOM3 ||
++                            ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                             break;
+                         }
+                         bool safe = true;
+@@ -2386,7 +2406,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+ 
+                 for (int id = i_delayed + 1; id < cgraph->n_nodes; id++) {
+                     ggml_tensor * next = cgraph->nodes[id];
+-                    if (next->view_src == node) {
++                    if (next->op == GGML_OP_MAP_CUSTOM3 || next->view_src == node) {
+                         return i_delayed;
+                     }
+                     for (int s = 0; s < GGML_MAX_SRC; s++) {
+@@ -2431,6 +2451,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                 return i_delayed;
+             };
+ 
++            {
++                const size_t cap_subgraphs = std::max<size_t>(backend_ctx->max_subgraphs, 2 * (size_t) cgraph->n_nodes + 1);
++                if (backend_ctx->subgraph_metas.size() < cap_subgraphs) {
++                    backend_ctx->subgraph_metas.resize(cap_subgraphs);
++                }
++                for (size_t j = 0; j < n_backends; j++) {
++                    auto & bcj = backend_ctx->backend_configs[j];
++                    if (bcj.cgraphs.size() < cap_subgraphs) {
++                        bcj.cgraphs.resize(cap_subgraphs);
++                    }
++                }
++            }
++
+             int i_start = 0;
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+@@ -2438,20 +2471,37 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                     continue;
+                 }
+                 const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(node, /*assume_sync =*/ false);
+-                if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
++                if (n_backends > 1 && node->op == GGML_OP_MAP_CUSTOM3 && split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
++                    // WP4-S6 (K31-009 Finding #7): Isolate MIRRORED GGML_OP_MAP_CUSTOM3 (e.g. K31-Strata) into its own
++                    // lockstep barrier segment so all N ranks capture/launch preceding dense graphs + AllReduces first,
++                    // then execute K31-Strata ONCE across all N ranks and broadcast the 0-ULP result!
++                    if (i > i_start) {
++                        for (size_t j = 0; j < n_backends; j++) {
++                            backend_ctx->backend_configs[j].cgraphs[n_subgraphs].offset = i_start;
++                        }
++                        backend_ctx->subgraph_metas[n_subgraphs] = { false, false };
++                        n_subgraphs++;
++                    }
++                    for (size_t j = 0; j < n_backends; j++) {
++                        backend_ctx->backend_configs[j].cgraphs[n_subgraphs].offset = i;
++                    }
++                    backend_ctx->subgraph_metas[n_subgraphs] = { true, false };
++                    n_subgraphs++;
++                    i_start = i + 1;
++                    continue;
++                }
++
++                const bool is_partial = (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL);
++                if (is_partial) {
+                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
+                 }
+-                const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
++                const bool new_subgraph = i + 1 == cgraph->n_nodes || is_partial;
+                 if (!new_subgraph) {
+                     continue;
+                 }
+ 
+-                const int i_delayed = get_i_delayed(i);
++                const int i_delayed = is_partial ? get_i_delayed(i) : i;
+ 
+-                // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
+-                // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
+-                //     its compute flag disabled and thus gets its data zeroed out.
+-                // If the AllReduce is delayed then the nodes until that point also need to have their compute flag disabled.
+                 if (i_delayed > i) {
+                     for (size_t j = 0; j < n_backends; j++) {
+                         auto & bcj = backend_ctx->backend_configs[j];
+@@ -2469,6 +2519,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                     auto & bcj = backend_ctx->backend_configs[j];
+                     bcj.cgraphs[n_subgraphs].offset = i_start;
+                 }
++                backend_ctx->subgraph_metas[n_subgraphs] = { false, is_partial };
+                 n_subgraphs++;
+                 i_start = i + 1;
+             }
+@@ -2686,6 +2737,41 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+ 
+ 
+     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
++        const auto & smeta = backend_ctx->subgraph_metas[i];
++        if (smeta.is_shared_custom3 && n_backends > 1) {
++            std::vector<ggml_backend_t> backends_vec(n_backends);
++            std::vector<ggml_tensor *>  nodes(n_backends);
++            for (size_t j = 0; j < n_backends; j++) {
++                auto & bcj = backend_ctx->backend_configs[j];
++                backends_vec[j] = bcj.backend;
++                GGML_ASSERT(bcj.cgraphs[i].cgraph_main->n_nodes == 1);
++                nodes[j] = bcj.cgraphs[i].cgraph_main->nodes[0];
++            }
++            if (backend_ctx->comm_map_custom3 != nullptr &&
++                backend_ctx->comm_map_custom3(backend_ctx->comm_ctx, backends_vec.data(), n_backends, nodes.data())) {
++                continue;
++            }
++            // Generic single-execution fallback (e.g. Meta(CPU,CPU,...) or non-Strata custom3 ops):
++            // synchronize all ranks, execute ONCE on rank 0, and copy 0-ULP output to ranks 1..N-1.
++            for (size_t j = 0; j < n_backends; j++) {
++                ggml_backend_synchronize(backend_ctx->backend_configs[j].backend);
++            }
++            auto & bc0 = backend_ctx->backend_configs[0];
++            const ggml_status st0 = ggml_backend_graph_compute_async(bc0.backend, bc0.cgraphs[i].cgraph_main);
++            if (st0 != GGML_STATUS_SUCCESS) {
++                return st0;
++            }
++            ggml_backend_synchronize(bc0.backend);
++            for (size_t j = 1; j < n_backends; j++) {
++                ggml_backend_tensor_copy_async(bc0.backend, backend_ctx->backend_configs[j].backend, nodes[0], nodes[j]);
++            }
++            // Prevent cross-stream WAR hazard where bc0.backend overwrites nodes[0] in subgraph i+1 before bcj finishes copying!
++            for (size_t j = 1; j < n_backends; j++) {
++                ggml_backend_synchronize(backend_ctx->backend_configs[j].backend);
++            }
++            continue;
++        }
++
+         for (size_t j = 0; j < n_backends; j++) {
+             auto & bcj = backend_ctx->backend_configs[j];
+             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+@@ -2694,7 +2780,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+             }
+         }
+ 
+-        if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
++        if (n_backends > 1 && smeta.ends_with_allreduce) {
+             bool backend_allreduce_success = false;
+             if (backend_ctx->comm_ctx) {
+                 std::vector<ggml_tensor *> nodes;
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 39b23be..51c40e4 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -6,10 +6,298 @@
+ #include "ggml-impl.h"
+ 
+ #include <algorithm>
++#include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_PEER_COPY)
++// ---------------------------------------------------------------------------
++// WP4-S6: CUDA-Graph-Safe 1-Shot BAR1 P2P SM-Store AllReduce for N in {2, 4}
++// ---------------------------------------------------------------------------
++static constexpr int    GGML_CUDA_BAR1_MAX_RANKS     = 4;
++static constexpr int    GGML_CUDA_BAR1_RING_SLOTS    = 4;
++static constexpr int    GGML_CUDA_BAR1_MAX_BLOCKS    = 16;
++static constexpr int    GGML_CUDA_BAR1_BLOCK_THREADS = 256;
++static constexpr size_t GGML_CUDA_BAR1_SLOT_BYTES    = 8ULL * 1024ULL * 1024ULL;
++
++struct ggml_cuda_bar1_rank_args {
++    uint8_t  * peer_inbox[GGML_CUDA_BAR1_MAX_RANKS];
++    uint32_t * peer_ready_flags[GGML_CUDA_BAR1_MAX_RANKS];
++    uint32_t * peer_ack_flags[GGML_CUDA_BAR1_MAX_RANKS];
++    uint32_t * d_self_epoch;
++    uint32_t * d_slot_read_done;
++};
++
++static __device__ __forceinline__ void ggml_cuda_bar1_sys_store_release_u32(uint32_t * addr, uint32_t val) {
++#if __CUDA_ARCH__ >= 800
++    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(val) : "memory");
++#else
++    __threadfence_system();
++    *reinterpret_cast<volatile uint32_t *>(addr) = val;
++#endif
++}
++
++static __device__ __forceinline__ uint32_t ggml_cuda_bar1_sys_load_acquire_u32(const uint32_t * addr) {
++    uint32_t val;
++#if __CUDA_ARCH__ >= 800
++    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
++#else
++    val = *reinterpret_cast<const volatile uint32_t *>(addr);
++    __threadfence_system();
++#endif
++    return val;
++}
++
++static __device__ __forceinline__ uint32_t ggml_cuda_bar1_gpu_atomic_inc_acq_rel_u32(uint32_t * addr) {
++    uint32_t old_val;
++#if __CUDA_ARCH__ >= 800
++    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old_val) : "l"(addr) : "memory");
++#else
++    __threadfence();
++    old_val = atomicAdd(addr, 1u);
++    __threadfence();
++#endif
++    return old_val;
++}
++
++static __device__ __forceinline__ void ggml_cuda_bar1_gpu_store_release_u32(uint32_t * addr, uint32_t val) {
++#if __CUDA_ARCH__ >= 800
++    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(addr), "r"(val) : "memory");
++#else
++    __threadfence();
++    *reinterpret_cast<volatile uint32_t *>(addr) = val;
++#endif
++}
++
++static __device__ __forceinline__ void ggml_cuda_bar1_st_cg_u32x4(uint4 * addr, uint4 v) {
++    asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
++                 :: "l"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
++}
++
++static __device__ __forceinline__ uint4 ggml_cuda_bar1_ld_cv_u32x4(const uint4 * addr) {
++    uint4 out;
++    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
++                 : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w) : "l"(addr) : "memory");
++    return out;
++}
++
++template <typename T>
++static __device__ __forceinline__ void ggml_cuda_bar1_st_cg_scalar(T * addr, T v) {
++    if constexpr (sizeof(T) == 4) {
++        uint32_t raw;
++        memcpy(&raw, &v, sizeof(uint32_t));
++        asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(addr), "r"(raw) : "memory");
++    } else {
++        uint16_t raw;
++        memcpy(&raw, &v, sizeof(uint16_t));
++        asm volatile("st.global.cg.u16 [%0], %1;" :: "l"(addr), "h"(raw) : "memory");
++    }
++}
++
++template <typename T>
++static __device__ __forceinline__ T ggml_cuda_bar1_ld_cv_scalar(const T * addr) {
++    T out;
++    if constexpr (sizeof(T) == 4) {
++        uint32_t raw;
++        asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(raw) : "l"(addr) : "memory");
++        memcpy(&out, &raw, sizeof(uint32_t));
++    } else {
++        uint16_t raw;
++        asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(raw) : "l"(addr) : "memory");
++        memcpy(&out, &raw, sizeof(uint16_t));
++    }
++    return out;
++}
++
++static __device__ __forceinline__ bool ggml_cuda_bar1_epoch_reached(uint32_t obs, uint32_t tgt) {
++    return static_cast<int32_t>(obs - tgt) >= 0;
++}
++
++template <int N_RANKS, typename T>
++static __global__ void __launch_bounds__(GGML_CUDA_BAR1_BLOCK_THREADS)
++ggml_cuda_bar1_oneshot_ar_kernel(
++        ggml_cuda_bar1_rank_args args,
++        int                      self_rank,
++        const T * __restrict__   src,
++        T * __restrict__         dst,
++        size_t                   n_elems,
++        uint32_t                 active_mask) {
++    static_assert(N_RANKS == 2 || N_RANKS == 4, "N_RANKS must be 2 or 4");
++    constexpr size_t ELEMS_PER_VEC = 16 / sizeof(T);
++
++    const int bid = (int) blockIdx.x;
++    const int tid = (int) threadIdx.x;
++    const int gsz = (int) gridDim.x;
++
++    __shared__ uint32_t s_epoch;
++    __shared__ int      s_is_last_cta;
++    if (tid == 0) {
++        const uint32_t next_ep = args.d_self_epoch[bid] + 1u;
++        args.d_self_epoch[bid] = next_ep;
++        s_epoch       = next_ep;
++        s_is_last_cta = 0;
++    }
++    __syncthreads();
++
++    const uint32_t ep   = s_epoch;
++    const uint32_t slot = ep & (GGML_CUDA_BAR1_RING_SLOTS - 1u);
++
++    // 1. Unconditional wraparound-safe slot consumption ACK wait across all 2^32 epochs
++    if (tid < N_RANKS) {
++        const uint32_t   need_ack   = ep - (uint32_t) GGML_CUDA_BAR1_RING_SLOTS;
++        const uint32_t * my_ack_ptr = args.peer_ack_flags[self_rank] + (size_t) slot * GGML_CUDA_BAR1_MAX_RANKS + tid;
++        while (!ggml_cuda_bar1_epoch_reached(ggml_cuda_bar1_sys_load_acquire_u32(my_ack_ptr), need_ack)) {
++#if __CUDA_ARCH__ >= 700
++            __nanosleep(32);
++#endif
++        }
++    }
++    __syncthreads();
++
++    const bool   src_aligned16 = ((uintptr_t) src & 0xFu) == 0u;
++    const bool   dst_aligned16 = ((uintptr_t) dst & 0xFu) == 0u;
++    const size_t n_vec      = n_elems / ELEMS_PER_VEC;
++    const size_t vec_beg    = (n_vec * (size_t) bid) / (size_t) gsz;
++    const size_t vec_end    = (n_vec * (size_t) (bid + 1)) / (size_t) gsz;
++    const size_t tail_beg   = n_vec * ELEMS_PER_VEC;
++    const size_t tail_cnt   = n_elems - tail_beg;
++    const size_t scalar_beg = tail_beg + (tail_cnt * (size_t) bid) / (size_t) gsz;
++    const size_t scalar_end = tail_beg + (tail_cnt * (size_t) (bid + 1)) / (size_t) gsz;
++    const size_t slot_base  = ((size_t) slot * (size_t) N_RANKS + (size_t) self_rank) * GGML_CUDA_BAR1_SLOT_BYTES;
++
++    // 2. Vectorized 16-byte L1-write-through (.cg) SM-store push (alignment-invariant CTA element ownership)
++    if ((active_mask & (1u << self_rank)) != 0u) {
++        if (vec_beg < vec_end) {
++            if (src_aligned16) {
++                const uint4 * src_v4 = reinterpret_cast<const uint4 *>(src);
++                for (size_t vi = vec_beg + (size_t) tid; vi < vec_end; vi += (size_t) GGML_CUDA_BAR1_BLOCK_THREADS) {
++                    const uint4 v = src_v4[vi];
++                    #pragma unroll
++                    for (int p = 0; p < N_RANKS; ++p) {
++                        uint4 * dst_v4 = reinterpret_cast<uint4 *>(args.peer_inbox[p] + slot_base);
++                        ggml_cuda_bar1_st_cg_u32x4(dst_v4 + vi, v);
++                    }
++                }
++            } else {
++                const size_t e0 = vec_beg * ELEMS_PER_VEC;
++                const size_t e1 = vec_end * ELEMS_PER_VEC;
++                for (size_t ei = e0 + (size_t) tid; ei < e1; ei += (size_t) GGML_CUDA_BAR1_BLOCK_THREADS) {
++                    const T sv = src[ei];
++                    #pragma unroll
++                    for (int p = 0; p < N_RANKS; ++p) {
++                        T * dst_s = reinterpret_cast<T *>(args.peer_inbox[p] + slot_base);
++                        ggml_cuda_bar1_st_cg_scalar<T>(dst_s + ei, sv);
++                    }
++                }
++            }
++        }
++        for (size_t ei = scalar_beg + (size_t) tid; ei < scalar_end; ei += (size_t) GGML_CUDA_BAR1_BLOCK_THREADS) {
++            const T sv = src[ei];
++            #pragma unroll
++            for (int p = 0; p < N_RANKS; ++p) {
++                T * dst_s = reinterpret_cast<T *>(args.peer_inbox[p] + slot_base);
++                ggml_cuda_bar1_st_cg_scalar<T>(dst_s + ei, sv);
++            }
++        }
++    }
++
++    __syncthreads();
++    __threadfence_system();
++
++    // 3. System-scope release store of per-CTA epoch arrival flag
++    if (tid < N_RANKS) {
++        const size_t flag_idx = ((size_t) slot * (size_t) N_RANKS + (size_t) self_rank) * GGML_CUDA_BAR1_MAX_BLOCKS + (size_t) bid;
++        ggml_cuda_bar1_sys_store_release_u32(args.peer_ready_flags[tid] + flag_idx, ep);
++    }
++
++    // 4. Spin-wait strictly on local GDDR6X ready mailbox
++    if (tid < N_RANKS) {
++        const size_t     my_flag_idx = ((size_t) slot * (size_t) N_RANKS + (size_t) tid) * GGML_CUDA_BAR1_MAX_BLOCKS + (size_t) bid;
++        const uint32_t * local_flag  = args.peer_ready_flags[self_rank] + my_flag_idx;
++        while (!ggml_cuda_bar1_epoch_reached(ggml_cuda_bar1_sys_load_acquire_u32(local_flag), ep)) {
++#if __CUDA_ARCH__ >= 700
++            __nanosleep(32);
++#endif
++        }
++    }
++    __syncthreads();
++
++    // 5. Canonical rank 0..N_RANKS-1 FP32 accumulation using .cv loads (bypasses stale SM L1 lines)
++    const uint8_t * my_slot_base = args.peer_inbox[self_rank] + (size_t) slot * (size_t) N_RANKS * GGML_CUDA_BAR1_SLOT_BYTES;
++    if (vec_beg < vec_end) {
++        uint4 * dst_out_v4 = reinterpret_cast<uint4 *>(dst);
++        for (size_t vi = vec_beg + (size_t) tid; vi < vec_end; vi += (size_t) GGML_CUDA_BAR1_BLOCK_THREADS) {
++            float acc[ELEMS_PER_VEC];
++            #pragma unroll
++            for (size_t k = 0; k < ELEMS_PER_VEC; ++k) {
++                acc[k] = 0.0f;
++            }
++            #pragma unroll
++            for (int r = 0; r < N_RANKS; ++r) {
++                if ((active_mask & (1u << r)) != 0u) {
++                    const uint4 * r_ptr  = reinterpret_cast<const uint4 *>(my_slot_base + (size_t) r * GGML_CUDA_BAR1_SLOT_BYTES) + vi;
++                    const uint4   raw_v4 = ggml_cuda_bar1_ld_cv_u32x4(r_ptr);
++                    T elems[ELEMS_PER_VEC];
++                    memcpy(elems, &raw_v4, sizeof(uint4));
++                    #pragma unroll
++                    for (size_t k = 0; k < ELEMS_PER_VEC; ++k) {
++                        acc[k] = __fadd_rn(acc[k], ggml_cuda_cast<float>(elems[k]));
++                    }
++                }
++            }
++            T out_elems[ELEMS_PER_VEC];
++            #pragma unroll
++            for (size_t k = 0; k < ELEMS_PER_VEC; ++k) {
++                out_elems[k] = ggml_cuda_cast<T>(acc[k]);
++            }
++            if (dst_aligned16) {
++                uint4 out_u4;
++                memcpy(&out_u4, out_elems, sizeof(uint4));
++                dst_out_v4[vi] = out_u4;
++            } else {
++                const size_t base_ei = vi * ELEMS_PER_VEC;
++                #pragma unroll
++                for (size_t k = 0; k < ELEMS_PER_VEC; ++k) {
++                    dst[base_ei + k] = out_elems[k];
++                }
++            }
++        }
++    }
++    for (size_t ei = scalar_beg + (size_t) tid; ei < scalar_end; ei += (size_t) GGML_CUDA_BAR1_BLOCK_THREADS) {
++        float acc = 0.0f;
++        #pragma unroll
++        for (int r = 0; r < N_RANKS; ++r) {
++            if ((active_mask & (1u << r)) != 0u) {
++                const T * r_ptr = reinterpret_cast<const T *>(my_slot_base + (size_t) r * GGML_CUDA_BAR1_SLOT_BYTES) + ei;
++                const T   rv    = ggml_cuda_bar1_ld_cv_scalar<T>(r_ptr);
++                acc = __fadd_rn(acc, ggml_cuda_cast<float>(rv));
++            }
++        }
++        dst[ei] = ggml_cuda_cast<T>(acc);
++    }
++
++    __syncthreads();
++
++    // 6. Grid-wide last-CTA consumption ACK via GPU-scope .acq_rel.gpu release sequence
++    if (tid == 0) {
++        const uint32_t done = ggml_cuda_bar1_gpu_atomic_inc_acq_rel_u32(args.d_slot_read_done + slot) + 1u;
++        if (done == (uint32_t) gsz) {
++            ggml_cuda_bar1_gpu_store_release_u32(args.d_slot_read_done + slot, 0u);
++            s_is_last_cta = 1;
++        }
++    }
++    __syncthreads();
++    if (s_is_last_cta) {
++        __threadfence_system();
++        if (tid < N_RANKS) {
++            uint32_t * peer_ack = args.peer_ack_flags[tid] + (size_t) slot * GGML_CUDA_BAR1_MAX_RANKS + self_rank;
++            ggml_cuda_bar1_sys_store_release_u32(peer_ack, ep);
++        }
++    }
++}
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_PEER_COPY)
++
+ // ---------------------------------------------------------------------------
+ // AllReduce for tensor-parallel inference across two GPUs (CUDA or
+ // ROCm/HIP).
+@@ -335,6 +623,18 @@ struct ggml_cuda_ar_pipeline {
+     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
+     // Use ggml_cuda_ar_arrival_ptr() to index.
+     ggml_cuda_ar_host_mapping arrival;
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_PEER_COPY)
++    bool                     bar1_enabled;
++    bool                     bar1_host_mapped;
++    int                      bar1_max_blocks;
++    uint8_t  *               bar1_inbox[GGML_CUDA_BAR1_MAX_RANKS];
++    uint32_t *               bar1_ready[GGML_CUDA_BAR1_MAX_RANKS];
++    uint32_t *               bar1_ack[GGML_CUDA_BAR1_MAX_RANKS];
++    uint32_t *               bar1_epoch[GGML_CUDA_BAR1_MAX_RANKS];
++    uint32_t *               bar1_read_done[GGML_CUDA_BAR1_MAX_RANKS];
++    ggml_cuda_bar1_rank_args bar1_rank_args[GGML_CUDA_BAR1_MAX_RANKS];
++#endif
+ };
+ 
+ // Base pointer for the (slot, rank) per-block token block.  The kernel adds
+@@ -399,14 +699,12 @@ static void ggml_cuda_ar_wait_for_compute(
+ 
+ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
+ 
+-    if (n_devices != 2) {
+-        GGML_LOG_DEBUG("%s: internal AllReduce only supports n_devices=2 (got %zu); "
++    if (n_devices != 2 && n_devices != 4) {
++        GGML_LOG_DEBUG("%s: internal AllReduce supports n_devices in {2, 4} (got %zu); "
+                        "falling back\n", __func__, n_devices);
+         return nullptr;
+     }
+ 
+-    // The chunked kernel uses __nanosleep (NVIDIA, sm70+) or
+-    // __builtin_amdgcn_s_sleep (AMD).
+     for (size_t i = 0; i < n_devices; ++i) {
+         const int cc = ggml_cuda_info().devices[devices[i]].cc;
+         if (cc < GGML_CUDA_CC_VOLTA) {
+@@ -417,6 +715,140 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+         }
+     }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_PEER_COPY)
++    const uint64_t bar1_pref = ggml_cuda_ar_env_u64("GGML_CUDA_P2P_BAR1", 1);
++    const auto & dev_info = ggml_cuda_info();
++    if (bar1_pref != 0 && dev_info.device_count == dev_info.physical_device_count) {
++        bool all_p2p_ok = true;
++        int  min_sms    = 1024;
++        for (size_t r = 0; r < n_devices && all_p2p_ok; ++r) {
++            ggml_cuda_set_device(devices[r]);
++            cudaDeviceProp prop{};
++            if (cudaGetDeviceProperties(&prop, dev_info.devices[devices[r]].physical_device) != cudaSuccess) {
++                all_p2p_ok = false;
++                break;
++            }
++            min_sms = std::min(min_sms, prop.multiProcessorCount);
++            for (size_t q = 0; q < n_devices; ++q) {
++                if (r == q) continue;
++                int can_p2p = 0;
++                const int phys_r = dev_info.devices[devices[r]].physical_device;
++                const int phys_q = dev_info.devices[devices[q]].physical_device;
++                if (cudaDeviceCanAccessPeer(&can_p2p, phys_r, phys_q) != cudaSuccess || !can_p2p) {
++                    (void) cudaGetLastError();
++                    all_p2p_ok = false;
++                    break;
++                }
++                cudaError_t pe = cudaDeviceEnablePeerAccess(phys_q, 0);
++                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
++                    (void) cudaGetLastError();
++                    all_p2p_ok = false;
++                    break;
++                }
++                (void) cudaGetLastError();
++            }
++        }
++        const bool allow_host_mapped = (ggml_cuda_ar_env_u64("GGML_CUDA_HOST_MAPPED_AR", 1) != 0);
++        if (all_p2p_ok || (min_sms < 1024 && allow_host_mapped)) {
++            auto * bp = new ggml_cuda_ar_pipeline{};
++            bp->n_devices        = (int) n_devices;
++            bp->bar1_enabled     = true;
++            bp->bar1_host_mapped = !all_p2p_ok;
++            for (size_t r = 0; r < n_devices; ++r) {
++                bp->devices[r] = devices[r];
++            }
++            ggml_cuda_set_device(devices[0]);
++            int max_bpm_f32 = 1, max_bpm_f16 = 1, max_bpm_bf16 = 1;
++            if (n_devices == 2) {
++                (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++                    &max_bpm_f32,  ggml_cuda_bar1_oneshot_ar_kernel<2, float>,        GGML_CUDA_BAR1_BLOCK_THREADS, 0);
++                (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++                    &max_bpm_f16,  ggml_cuda_bar1_oneshot_ar_kernel<2, half>,         GGML_CUDA_BAR1_BLOCK_THREADS, 0);
++                (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++                    &max_bpm_bf16, ggml_cuda_bar1_oneshot_ar_kernel<2, nv_bfloat16>,  GGML_CUDA_BAR1_BLOCK_THREADS, 0);
++            } else {
++                (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++                    &max_bpm_f32,  ggml_cuda_bar1_oneshot_ar_kernel<4, float>,        GGML_CUDA_BAR1_BLOCK_THREADS, 0);
++                (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++                    &max_bpm_f16,  ggml_cuda_bar1_oneshot_ar_kernel<4, half>,         GGML_CUDA_BAR1_BLOCK_THREADS, 0);
++                (void) cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++                    &max_bpm_bf16, ggml_cuda_bar1_oneshot_ar_kernel<4, nv_bfloat16>,  GGML_CUDA_BAR1_BLOCK_THREADS, 0);
++            }
++            const int max_bpm  = std::min({max_bpm_f32, max_bpm_f16, max_bpm_bf16});
++            const int safe_cap = std::max(1, (min_sms * std::max(1, max_bpm)) / 2);
++            bp->bar1_max_blocks = std::min({GGML_CUDA_BAR1_MAX_BLOCKS, min_sms, safe_cap});
++
++            const size_t inbox_b = (size_t) GGML_CUDA_BAR1_RING_SLOTS * n_devices * GGML_CUDA_BAR1_SLOT_BYTES;
++            const size_t ready_b = (size_t) GGML_CUDA_BAR1_RING_SLOTS * n_devices * GGML_CUDA_BAR1_MAX_BLOCKS * sizeof(uint32_t);
++            const size_t ack_b   = (size_t) GGML_CUDA_BAR1_RING_SLOTS * GGML_CUDA_BAR1_MAX_RANKS * sizeof(uint32_t);
++            const size_t epoch_b = (size_t) GGML_CUDA_BAR1_MAX_BLOCKS * sizeof(uint32_t);
++            const size_t rdone_b = (size_t) GGML_CUDA_BAR1_RING_SLOTS * sizeof(uint32_t);
++
++            bool alloc_ok = true;
++            const unsigned int hm_flags = cudaHostAllocPortable | cudaHostAllocMapped;
++            for (size_t r = 0; r < n_devices; ++r) {
++                ggml_cuda_set_device(devices[r]);
++                const bool peer_ok = bp->bar1_host_mapped
++                    ? (cudaHostAlloc((void **) &bp->bar1_inbox[r], inbox_b, hm_flags) == cudaSuccess &&
++                       cudaHostAlloc((void **) &bp->bar1_ready[r], ready_b, hm_flags) == cudaSuccess &&
++                       cudaHostAlloc((void **) &bp->bar1_ack[r],   ack_b,   hm_flags) == cudaSuccess)
++                    : (cudaMalloc(&bp->bar1_inbox[r], inbox_b) == cudaSuccess &&
++                       cudaMalloc(&bp->bar1_ready[r], ready_b) == cudaSuccess &&
++                       cudaMalloc(&bp->bar1_ack[r],   ack_b)   == cudaSuccess);
++                if (!peer_ok ||
++                    cudaMalloc(&bp->bar1_epoch[r],     epoch_b) != cudaSuccess ||
++                    cudaMalloc(&bp->bar1_read_done[r], rdone_b) != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    alloc_ok = false;
++                    break;
++                }
++                if (bp->bar1_host_mapped) {
++                    memset(bp->bar1_inbox[r], 0, inbox_b);
++                    memset(bp->bar1_ready[r], 0, ready_b);
++                    memset(bp->bar1_ack[r],   0, ack_b);
++                } else {
++                    CUDA_CHECK(cudaMemset(bp->bar1_inbox[r], 0, inbox_b));
++                    CUDA_CHECK(cudaMemset(bp->bar1_ready[r], 0, ready_b));
++                    CUDA_CHECK(cudaMemset(bp->bar1_ack[r],   0, ack_b));
++                }
++                CUDA_CHECK(cudaMemset(bp->bar1_epoch[r],     0, epoch_b));
++                CUDA_CHECK(cudaMemset(bp->bar1_read_done[r], 0, rdone_b));
++                CUDA_CHECK(cudaDeviceSynchronize());
++            }
++            if (!alloc_ok) {
++                ggml_cuda_ar_pipeline_free(bp);
++                if (n_devices != 2) {
++                    return nullptr;
++                }
++            } else {
++                for (size_t r = 0; r < n_devices; ++r) {
++                    memset(&bp->bar1_rank_args[r], 0, sizeof(ggml_cuda_bar1_rank_args));
++                    for (size_t q = 0; q < n_devices; ++q) {
++                        bp->bar1_rank_args[r].peer_inbox[q]       = bp->bar1_inbox[q];
++                        bp->bar1_rank_args[r].peer_ready_flags[q] = bp->bar1_ready[q];
++                        bp->bar1_rank_args[r].peer_ack_flags[q]   = bp->bar1_ack[q];
++                    }
++                    bp->bar1_rank_args[r].d_self_epoch     = bp->bar1_epoch[r];
++                    bp->bar1_rank_args[r].d_slot_read_done = bp->bar1_read_done[r];
++                }
++                GGML_LOG_INFO("%s: initialized WP4-S6 1-shot %s AllReduce (%zu GPUs, %d lockstep CTAs, %zu MiB/GPU 4-slot ring)\n",
++                              __func__, bp->bar1_host_mapped ? "Host-Mapped Zero-Copy" : "BAR1 P2P",
++                              n_devices, bp->bar1_max_blocks, inbox_b >> 20);
++                return bp;
++            }
++        } else if (n_devices != 2) {
++            GGML_LOG_WARN("%s: BAR1 P2P unavailable across %zu GPUs; falling back to meta butterfly\n", __func__, n_devices);
++            return nullptr;
++        }
++    } else if (n_devices != 2) {
++        return nullptr;
++    }
++#else
++    if (n_devices != 2) {
++        return nullptr;
++    }
++#endif
++
+     auto * p = new ggml_cuda_ar_pipeline{};
+     p->n_devices        = n_devices;
+     p->copy_bytes       = GGML_CUDA_AR_COPY_MAX_BYTES;
+@@ -582,6 +1014,25 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+         }
+     }
+     p->arrival.free();
++#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_PEER_COPY)
++    if (p->bar1_enabled) {
++        for (int i = 0; i < p->n_devices; ++i) {
++            ggml_cuda_set_device(p->devices[i]);
++            CUDA_CHECK(cudaDeviceSynchronize());
++            if (p->bar1_host_mapped) {
++                if (p->bar1_inbox[i]) { CUDA_CHECK(cudaFreeHost(p->bar1_inbox[i])); }
++                if (p->bar1_ready[i]) { CUDA_CHECK(cudaFreeHost(p->bar1_ready[i])); }
++                if (p->bar1_ack[i])   { CUDA_CHECK(cudaFreeHost(p->bar1_ack[i])); }
++            } else {
++                if (p->bar1_inbox[i]) { CUDA_CHECK(cudaFree(p->bar1_inbox[i])); }
++                if (p->bar1_ready[i]) { CUDA_CHECK(cudaFree(p->bar1_ready[i])); }
++                if (p->bar1_ack[i])   { CUDA_CHECK(cudaFree(p->bar1_ack[i])); }
++            }
++            if (p->bar1_epoch[i])     { CUDA_CHECK(cudaFree(p->bar1_epoch[i])); }
++            if (p->bar1_read_done[i]) { CUDA_CHECK(cudaFree(p->bar1_read_done[i])); }
++        }
++    }
++#endif
+     delete p;
+ }
+ 
+@@ -752,7 +1203,7 @@ bool ggml_cuda_ar_allreduce(
+     GGML_ASSERT(p != nullptr);
+ 
+     const int n = p->n_devices;
+-    GGML_ASSERT(n == 2);
++    GGML_ASSERT(n == 2 || n == 4);
+ 
+     const ggml_type input_type = tensors[0]->type;
+     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
+@@ -760,6 +1211,62 @@ bool ggml_cuda_ar_allreduce(
+     const int64_t ne = ggml_nelements(tensors[0]);
+     GGML_ASSERT(ne > 0);
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_PEER_COPY)
++    if (p->bar1_enabled) {
++        uint32_t active_mask = 0u;
++        for (int i = 0; i < n; ++i) {
++            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
++                active_mask |= (1u << i);
++            }
++        }
++        const size_t elem_bytes = ggml_type_size(input_type);
++        if (active_mask == 0u) {
++            for (int i = 0; i < n; ++i) {
++                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++                ggml_cuda_set_device(p->devices[i]);
++                CUDA_CHECK(cudaMemsetAsync(tensors[i]->data, 0, (size_t) ne * elem_bytes, cuda_ctx->stream()));
++            }
++            return true;
++        }
++        const size_t max_chunk_elems = GGML_CUDA_BAR1_SLOT_BYTES / elem_bytes;
++        const int    blocks          = p->bar1_max_blocks;
++        for (size_t off = 0; off < (size_t) ne; off += max_chunk_elems) {
++            const size_t chunk = std::min((size_t) ne - off, max_chunk_elems);
++            for (int i = 0; i < n; ++i) {
++                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
++                ggml_cuda_set_device(p->devices[i]);
++                cudaStream_t stream = cuda_ctx->stream();
++                char * data = static_cast<char *>(tensors[i]->data) + off * elem_bytes;
++
++#define LAUNCH_BAR1_AR(N_CONST, T_ELEM)                 ggml_cuda_bar1_oneshot_ar_kernel<N_CONST, T_ELEM><<<blocks, GGML_CUDA_BAR1_BLOCK_THREADS, 0, stream>>>(                     p->bar1_rank_args[i], i, reinterpret_cast<const T_ELEM *>(data), reinterpret_cast<T_ELEM *>(data), chunk, active_mask)
++
++                if (n == 2) {
++                    switch (input_type) {
++                        case GGML_TYPE_F32:  LAUNCH_BAR1_AR(2, float);       break;
++                        case GGML_TYPE_F16:  LAUNCH_BAR1_AR(2, half);        break;
++                        case GGML_TYPE_BF16: LAUNCH_BAR1_AR(2, nv_bfloat16); break;
++                        default: GGML_ASSERT(false);
++                    }
++                } else {
++                    switch (input_type) {
++                        case GGML_TYPE_F32:  LAUNCH_BAR1_AR(4, float);       break;
++                        case GGML_TYPE_F16:  LAUNCH_BAR1_AR(4, half);        break;
++                        case GGML_TYPE_BF16: LAUNCH_BAR1_AR(4, nv_bfloat16); break;
++                        default: GGML_ASSERT(false);
++                    }
++                }
++#undef LAUNCH_BAR1_AR
++                CUDA_CHECK(cudaGetLastError());
++            }
++        }
++        return true;
++    }
++#endif
++    if (n != 2 || (ggml_nbytes(tensors[0]) & 0xF) != 0) {
++        return false;
++    }
++
+     const size_t   input_nbytes = ggml_nbytes(tensors[0]);
+ 
+     // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8bae601..cf41f4e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -99,6 +99,11 @@
+ #include <nvml.h>
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ 
++#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include <cstring>
++#include <dlfcn.h>
++#endif
++
+ static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
+ 
+ #define GGML_LOG_WARN_ONCE(str) \
+@@ -117,6 +122,98 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
+ }
+ 
+ // map a (possibly virtual) device id to the physical CUDA device that backs it
++// v10 Pillar #2: Native CUDA Backend Interleaved K31-Strata Custom-Op Bridge
++static constexpr uint64_t K31_CUDA_STRATA_ABI_MAGIC_V10 = 0x4b3331535452563aULL;
++static std::atomic<uint64_t> g_k31_cuda_graph_captures{0};
++static std::atomic<uint64_t> g_k31_cuda_graph_replays{0};
++
++extern "C" GGML_BACKEND_API uint64_t ggml_cuda_k31_graph_captures(void) {
++    return g_k31_cuda_graph_captures.load(std::memory_order_relaxed);
++}
++
++extern "C" GGML_BACKEND_API uint64_t ggml_cuda_k31_graph_replays(void) {
++    return g_k31_cuda_graph_replays.load(std::memory_order_relaxed);
++}
++
++struct k31_cuda_strata_layer_head {
++    uint64_t abi_magic;
++};
++
++using k31_strata_moe_cuda_op_fn    = bool (*)(int owner_dev, void * owner_stream, ggml_tensor * dst);
++using k31_strata_moe_cuda_tp_op_fn = bool (*)(int n_ranks, const int * phys_devs, void * const * streams, ggml_tensor * const * dsts);
++
++struct k31_cuda_strata_bridge {
++    bool                         enabled         = false;
++    ggml_custom3_op_t            expected_cpu_op = nullptr;
++    k31_strata_moe_cuda_op_fn    cuda_op         = nullptr;
++    k31_strata_moe_cuda_tp_op_fn cuda_tp_op      = nullptr;
++};
++
++static const k31_cuda_strata_bridge & get_k31_cuda_strata_bridge() {
++    static const k31_cuda_strata_bridge b = []() {
++        k31_cuda_strata_bridge out{};
++#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        const char * en = std::getenv("K31_STRATA_CUDA_OP");
++        if (en != nullptr && std::atoi(en) == 0) {
++            return out;
++        }
++        const char * so_path = std::getenv("K31_STRATA_LIB");
++        if (!so_path || !*so_path) {
++            return out;
++        }
++        void * h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
++        if (!h) {
++            return out;
++        }
++        out.expected_cpu_op = reinterpret_cast<ggml_custom3_op_t>(dlsym(h, "k31_strata_moe_custom_op"));
++        out.cuda_op         = reinterpret_cast<k31_strata_moe_cuda_op_fn>(dlsym(h, "k31_strata_moe_cuda_op"));
++        out.cuda_tp_op      = reinterpret_cast<k31_strata_moe_cuda_tp_op_fn>(dlsym(h, "k31_strata_moe_cuda_tp_op"));
++        out.enabled         = (out.expected_cpu_op != nullptr && out.cuda_op != nullptr);
++        if (out.enabled) {
++            GGML_LOG_INFO("[K31-Strata v10] Registered native ggml-cuda GGML_OP_MAP_CUSTOM3 stream hook (%s, tp=%d)\n",
++                          so_path, out.cuda_tp_op ? 1 : 0);
++        }
++#endif
++        return out;
++    }();
++    return b;
++}
++
++static bool is_k31_strata_cuda_op(const ggml_tensor * op) {
++    if (op == nullptr || op->op != GGML_OP_MAP_CUSTOM3) {
++        return false;
++    }
++    const auto & bridge = get_k31_cuda_strata_bridge();
++    if (!bridge.enabled) {
++        return false;
++    }
++    ggml_map_custom3_op_params p{};
++    memcpy(&p, op->op_params, sizeof(p));
++    if (p.fun != bridge.expected_cpu_op || p.userdata == nullptr) {
++        return false;
++    }
++    const auto * head = static_cast<const k31_cuda_strata_layer_head *>(p.userdata);
++    if (head->abi_magic != K31_CUDA_STRATA_ABI_MAGIC_V10) {
++        return false;
++    }
++    const ggml_tensor * s0 = op->src[0];
++    const ggml_tensor * s1 = op->src[1];
++    const ggml_tensor * s2 = op->src[2];
++    if (!s0 || !s1) {
++        return false;
++    }
++    if (op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (!ggml_is_contiguous(op) || !ggml_is_contiguous(s0) || !ggml_is_contiguous(s1)) {
++        return false;
++    }
++    if (s2 != nullptr && (s2->type != GGML_TYPE_F32 || !ggml_is_contiguous(s2))) {
++        return false;
++    }
++    return true;
++}
++
+ static int ggml_cuda_get_physical_device(int device) {
+     const ggml_cuda_device_info & info = ggml_cuda_info();
+     GGML_ASSERT(device >= 0 && device < info.device_count);
+@@ -874,17 +971,16 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+ 
+ #ifdef USE_CUDA_GRAPH
+ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
+-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
+-    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
+-        next_graph_eviction_time = time_now + 10'000'000;
++    // Give cached speculative bucket graphs 60s before idle eviction so multi-bucket D-cut shapes stay resident.
++    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 60'000'000) {
++        next_graph_eviction_time = time_now + 60'000'000;
+     }
+     last_graph_use_time = time_now;
+ 
+-    // Sweep every 5s during active use, evicting graphs unused for at least 10s.
+     if (time_now >= next_graph_eviction_time) {
+-        next_graph_eviction_time = time_now + 5'000'000;
++        next_graph_eviction_time = time_now + 15'000'000;
+         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+-            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
++            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 60'000'000) {
+                 it = cuda_graphs.erase(it);
+             } else {
+                 ++it;
+@@ -1493,7 +1589,9 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
+     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
+ 
+     const size_t n_backends = comm_ctx->backends.size();
+-    GGML_ASSERT(n_backends == 2);
++    if (n_backends != 2 && n_backends != 4) {
++        return false;
++    }
+     GGML_ASSERT(tensors[0] != nullptr);
+ 
+     const int64_t   ne   = ggml_nelements(tensors[0]);
+@@ -1529,7 +1627,6 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
+                            __func__, i, tensors[i]->data, (int) type, ne);
+             return false;
+         }
+-        GGML_ASSERT((ggml_nbytes(tensors[i]) & 0xF) == 0);
+     }
+ 
+     return ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
+@@ -1649,7 +1746,7 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
+         std::string env_str(env);
+         if (env_str == "nccl") {
+             ggml_backend_cuda_comm_init_nccl(ret);
+-        } else if (env_str == "internal") {
++        } else if (env_str == "internal" || env_str == "bar1") {
+             ggml_backend_cuda_comm_init_internal(ret);
+         } else if (env_str == "none") {
+             ggml_backend_cuda_comm_init_none(ret);
+@@ -2939,6 +3036,16 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_TOP_K_MASK:
+             ggml_cuda_op_top_k_mask(ctx, dst);
+             break;
++        case GGML_OP_MAP_CUSTOM3:
++            {
++                const auto & bridge = get_k31_cuda_strata_bridge();
++                if (!is_k31_strata_cuda_op(dst) ||
++                    !bridge.cuda_op(ggml_cuda_get_physical_device(ctx.device), ctx.stream(), dst)) {
++                    return false;
++                }
++                ggml_cuda_set_device(ctx.device);
++            }
++            break;
+         default:
+             return false;
+     }
+@@ -3123,14 +3230,116 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+     return use_cuda_graph;
+ }
+ 
+-static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+-    return cgraph->nodes[0];
++struct k31_cuda_graph_shape_desc {
++    bool    used       = false;
++    int32_t n_nodes    = 0;
++    int64_t ne0_1      = 0;
++    int64_t ne0_2      = 0;
++    int64_t ne_last_1  = 0;
++    int64_t ne_last_2  = 0;
++    int64_t eff_tok    = 0;
++    int64_t strata_seq = 0;
++
++    bool matches(int32_t nn, int64_t a1, int64_t a2, int64_t b1, int64_t b2, int64_t et, int64_t sq) const {
++        return used && n_nodes == nn && ne0_1 == a1 && ne0_2 == a2 &&
++               ne_last_1 == b1 && ne_last_2 == b2 && eff_tok == et && strata_seq == sq;
++    }
++};
++
++struct k31_cuda_graph_shape_ring4 {
++    k31_cuda_graph_shape_desc slots[4];
++    uint64_t                  last_tick[4] = {0, 0, 0, 0};
++};
++
++// Bounded 4-shape composite-equality CUDA Graph key for small speculative verification graphs (<=16 tokens):
++// Works across split per-layer graphs, v10 merged multi-layer subgraphs, AND WP4-S6 TP2/TP4 dense subgraphs
++// (where first->ne[1] can be n_head_local in {16, 32} while token count lives in first->ne[2] / last->ne[1]).
++static const void * ggml_cuda_graph_get_key(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
++    static_assert(alignof(ggml_tensor) >= 4, "ggml_tensor alignment must be >= 4 bytes");
++    if (cgraph == nullptr || cgraph->n_nodes <= 0 || cgraph->nodes[0] == nullptr) {
++        return nullptr;
++    }
++    const ggml_tensor * first = cgraph->nodes[0];
++    const ggml_tensor * last  = cgraph->nodes[cgraph->n_nodes - 1];
++    const int64_t ne0_1       = first->ne[1];
++    const int64_t ne0_2       = first->ne[2];
++    const int64_t ne_last_1   = last ? last->ne[1] : ne0_1;
++    const int64_t ne_last_2   = last ? last->ne[2] : ne0_2;
++    int64_t strata_tok        = -1;
++    int64_t strata_seq        = -1;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * nd = cgraph->nodes[i];
++        if (nd && nd->op == GGML_OP_MAP_CUSTOM3 && nd->src[0] && nd->src[1]) {
++            strata_tok = nd->src[0]->ne[1];
++            strata_seq = nd->src[1]->ne[2];
++            break;
++        }
++    }
++    const int64_t last_tok = (ne_last_2 > 1) ? ne_last_2 : ne_last_1;
++    const int64_t eff_tok  = (strata_tok > 0) ? strata_tok : last_tok;
++    const bool    first_ok = (first->ne[2] <= 16 && first->ne[3] <= 16) && (first->ne[2] > 1 || first->ne[1] <= 128);
++    if (eff_tok <= 0 || eff_tok > 16 || !first_ok || cuda_ctx == nullptr) {
++        return first;
++    }
++
++    const uintptr_t base_ptr = reinterpret_cast<uintptr_t>(first) & ~uintptr_t(3);
++    struct ctx_node_pair {
++        const ggml_backend_cuda_context * ctx;
++        uintptr_t                         base;
++        bool operator==(const ctx_node_pair & o) const { return ctx == o.ctx && base == o.base; }
++    };
++    struct ctx_node_hash {
++        size_t operator()(const ctx_node_pair & p) const {
++            return std::hash<const void *>{}(p.ctx) ^ (std::hash<uintptr_t>{}(p.base) * 0x9e3779b97f4a7c15ULL);
++        }
++    };
++
++    static std::mutex                                                                   s_mtx;
++    static std::unordered_map<ctx_node_pair, k31_cuda_graph_shape_ring4, ctx_node_hash> s_rings;
++    static uint64_t                                                                     s_tick = 0;
++
++    std::lock_guard<std::mutex> lk(s_mtx);
++    if (cuda_ctx->cuda_graphs.empty() && !s_rings.empty()) {
++        for (auto it = s_rings.begin(); it != s_rings.end(); ) {
++            if (it->first.ctx == cuda_ctx) {
++                it = s_rings.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++    auto & ring = s_rings[{cuda_ctx, base_ptr}];
++    const uint64_t tick = ++s_tick;
++
++    for (int s = 0; s < 4; ++s) {
++        if (ring.slots[s].matches(cgraph->n_nodes, ne0_1, ne0_2, ne_last_1, ne_last_2, eff_tok, strata_seq)) {
++            ring.last_tick[s] = tick;
++            return reinterpret_cast<const void *>(base_ptr | uintptr_t(s));
++        }
++    }
++    int victim = 0;
++    for (int s = 0; s < 4; ++s) {
++        if (!ring.slots[s].used) {
++            victim = s;
++            break;
++        }
++        if (ring.last_tick[s] < ring.last_tick[victim]) {
++            victim = s;
++        }
++    }
++    const void * victim_key = reinterpret_cast<const void *>(base_ptr | uintptr_t(victim));
++    if (ring.slots[victim].used) {
++        cuda_ctx->cuda_graphs.erase(victim_key);
++    }
++    ring.slots[victim] = { true, cgraph->n_nodes, ne0_1, ne0_2, ne_last_1, ne_last_2, eff_tok, strata_seq };
++    ring.last_tick[victim] = tick;
++    return victim_key;
+ }
+ 
+ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+     bool res = false;
+ 
+-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
++    const void * graph_key = ggml_cuda_graph_get_key(cuda_ctx, cgraph);
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (cgraph->uid != 0 &&
+@@ -3253,11 +3462,19 @@ static int ggml_cuda_graph_chunk_size() {
+     return chunk_size;
+ }
+ 
+-// end the capture of chunk `idx`, update or create its executable and launch it
+-static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
++// end the capture of current stream segment; skip empty 0-node segments cleanly, otherwise instantiate/launch & append to schedule
++static void ggml_cuda_graph_end_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t & n_chunks) {
+     cudaGraph_t cuda_graph = nullptr;
+     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+ 
++    size_t num_captured_nodes = 0;
++    CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nullptr, &num_captured_nodes));
++    if (num_captured_nodes == 0) {
++        CUDA_CHECK(cudaGraphDestroy(cuda_graph));
++        return;
++    }
++
++    const size_t idx = n_chunks++;
+     if (idx < graph->instances.size()) {
+         ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+     } else {
+@@ -3271,6 +3488,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+ 
+     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
++    graph->schedule.push_back({ false, idx });
+ }
+ #endif // USE_CUDA_GRAPH
+ 
+@@ -3316,6 +3534,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+         // With the use of CUDA graphs, the execution will be performed by the graph launch.
+         if (!use_cuda_graph || cuda_graph_update_required) {
+             [[maybe_unused]] int prev_i = 0;
++#ifdef USE_CUDA_GRAPH
++            if (use_cuda_graph && cuda_graph_update_required) {
++                graph->schedule.clear();
++            }
++#endif
+ 
+             if (stream_ctx.concurrent_events.size() > 0) {
+                 should_launch_concurrent_events = true;
+@@ -3384,8 +3607,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ #ifdef USE_CUDA_GRAPH
+                 // fused nodes are skipped together, so a cut never splits a fusion
+                 // a concurrent region must join before its capture can end
+-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
++                if (use_cuda_graph && cuda_graph_update_required && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
++                    ggml_cuda_graph_end_chunk(cuda_ctx, graph, n_chunks);
+                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                     chunk_end = i + chunk_size;
+                 }
+@@ -3459,6 +3682,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
++#ifdef USE_CUDA_GRAPH
++                if (use_cuda_graph && cuda_graph_update_required && is_k31_strata_cuda_op(node)) {
++                    GGML_ASSERT(!is_concurrent_event_active);
++                    ggml_cuda_graph_end_chunk(cuda_ctx, graph, n_chunks);
++                    bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                    if (!ok) {
++                        GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
++                    }
++                    GGML_ASSERT(ok);
++                    graph->schedule.push_back({ true, (size_t) i });
++                    CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
++                    chunk_end = chunk_size > 0 ? (i + 1 + chunk_size) : 0;
++                    continue;
++                }
++#endif // USE_CUDA_GRAPH
++
+                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+@@ -3473,13 +3712,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+ #ifdef USE_CUDA_GRAPH
+         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
+-            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
++            ggml_cuda_graph_end_chunk(cuda_ctx, graph, n_chunks);
+ 
+             // drop the chunks left over from a longer graph
+             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
+                 CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
+             }
+             graph->instances.resize(n_chunks);
++            g_k31_cuda_graph_captures.fetch_add(1, std::memory_order_relaxed);
+             graph_evaluated_or_captured = true; // CUDA graph has been captured
+ 
+             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+@@ -3492,9 +3732,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+     }
+ 
+     if (use_cuda_graph && !cuda_graph_update_required) {
+-        // the chunks were launched during capture, otherwise launch them here
+-        for (cudaGraphExec_t instance : graph->instances) {
+-            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
++        g_k31_cuda_graph_replays.fetch_add(1, std::memory_order_relaxed);
++        // Replay captured CUDA graph chunks interleaved in exact topological order with Strata custom ops!
++        for (const auto & step : graph->schedule) {
++            if (!step.is_custom_op) {
++                CUDA_CHECK(cudaGraphLaunch(graph->instances[step.index], cuda_ctx->stream()));
++            } else {
++                GGML_ASSERT(step.index < (size_t) cgraph->n_nodes);
++                ggml_tensor * cnode = cgraph->nodes[step.index];
++                GGML_ASSERT(is_k31_strata_cuda_op(cnode));
++                bool ok = ggml_cuda_compute_forward(*cuda_ctx, cnode);
++                GGML_ASSERT(ok);
++            }
+         }
+ #else
+         GGML_UNUSED(graph_key);
+@@ -3507,7 +3756,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+-    if (graph->instances.empty()) {
++    if (graph->instances.empty() && graph->schedule.empty()) {
+         if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+@@ -3530,7 +3779,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     const void * graph_key = nullptr;
+ 
+ #ifdef USE_CUDA_GRAPH
+-    graph_key = ggml_cuda_graph_get_key(cgraph);
++    graph_key = ggml_cuda_graph_get_key(cuda_ctx, cgraph);
+ 
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ 
+@@ -3563,7 +3812,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                     }
+                 } else {
+                     use_cuda_graph = true;
+-                    cuda_graph_update_required = graph->instances.empty();
++                    cuda_graph_update_required = graph->instances.empty() && graph->schedule.empty();
+                 }
+             }
+         }
+@@ -3620,7 +3869,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+     }
+ 
+ #ifdef USE_CUDA_GRAPH
+-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
++    const void * graph_key = ggml_cuda_graph_get_key(cuda_ctx, cgraph);
+     const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ #else
+     const bool use_cuda_graph = false;
+@@ -4647,6 +4896,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
+         case GGML_OP_TOP_K_MASK:
+             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
++        case GGML_OP_MAP_CUSTOM3:
++            return is_k31_strata_cuda_op(op);
+         case GGML_OP_SLEEP:
+ #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+             return false;
+@@ -4834,6 +5085,31 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+     }
++    if (strcmp(name, "ggml_backend_comm_map_custom3") == 0) {
++        return (void *) +[](void * /*comm_ctx*/, ggml_backend_t * backends, size_t n_backends, ggml_tensor ** nodes) -> bool {
++            if (n_backends == 0 || n_backends > 8 || backends == nullptr || nodes == nullptr) {
++                return false;
++            }
++            const auto & bridge = get_k31_cuda_strata_bridge();
++            if (!bridge.enabled || bridge.cuda_tp_op == nullptr || !is_k31_strata_cuda_op(nodes[0])) {
++                return false;
++            }
++            int    phys_devs[8] = {0};
++            void * streams[8]   = {nullptr};
++            for (size_t r = 0; r < n_backends; ++r) {
++                if (!ggml_backend_is_cuda(backends[r])) {
++                    return false;
++                }
++                auto * cctx  = static_cast<ggml_backend_cuda_context *>(backends[r]->context);
++                phys_devs[r] = ggml_cuda_get_physical_device(cctx->device);
++                streams[r]   = cctx->stream();
++            }
++            const int prev_dev = ggml_cuda_get_device();
++            const bool ok = bridge.cuda_tp_op((int) n_backends, phys_devs, streams, nodes);
++            ggml_cuda_set_device(prev_dev);
++            return ok;
++        };
++    }
+ #ifdef GGML_USE_NCCL
+     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
+         return (void *)ggml_backend_cuda_comm_init_rank;
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index bb51ef9..a4e8d73 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -46,8 +46,13 @@ struct ggml_cuda_graph {
+             CUDA_CHECK(cudaGraphExecDestroy(instance));
+         }
+     }
+-    // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
++    // the ggml graph is captured as a series of CUDA graphs interleaved with optional non-capturable custom ops
+     std::vector<ggml_cuda_graph_instance> instances;
++    struct exec_step {
++        bool   is_custom_op = false;
++        size_t index        = 0;
++    };
++    std::vector<exec_step> schedule;
+     size_t num_nodes = 0;
+     std::vector<cudaGraphNode_t> nodes;
+     bool disable_due_to_gpu_arch = false;
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index fe0b808..893adf9 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -1620,7 +1620,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_KIMI_LINEAR:
+         case LLM_ARCH_BAILINGMOE3:
+         case LLM_ARCH_KIMI_K3:
+-        case LLM_ARCH_KIMI_K31:
+         case LLM_ARCH_RAON1_MINI:
+         case LLM_ARCH_QWEN3TTS:
+         case LLM_ARCH_LIMITE:
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f06ea2e..51498ee 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -440,6 +440,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
+         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
+     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
++    const bool is_kimi_k31  = ud->model->arch == LLM_ARCH_KIMI_K31;
+ 
+     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
+     if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
+@@ -493,6 +494,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     static const std::regex pattern_ssm_out_weight  ("blk\\.\\d*\\.ssm_out.weight");
+     static const std::regex pattern_kda_conv1d      ("blk\\.\\d*\\.ssm_conv1d_(q|k|v)\\.weight");
+     static const std::regex pattern_kda_gate_b      ("blk\\.\\d*\\.ssm_(f|g)_b\\.weight");
++    static const std::regex pattern_ssm_g           ("blk\\.\\d*\\.ssm_g\\.weight");
+ 
+     static const std::regex pattern_ffn_up_weight     ("blk\\.\\d*\\.ffn_up(_exps)?.weight");
+     static const std::regex pattern_ffn_up_bias       ("blk\\.\\d*\\.ffn_up(_exps)?.bias");
+@@ -585,13 +587,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+             }
+         }
+-        if (is_glm5_next) {
++        if (is_glm5_next || is_kimi_k31) {
+             // split the KDA and MLA heads, the MLA latent cache and the indexer stay mirrored
+             if (std::regex_match(tensor_name, pattern_kv_cache)) {
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+             }
+             if (std::regex_match(tensor_name, pattern_attn_q_b_weight) || std::regex_match(tensor_name, pattern_kda_gate_b) ||
+-                    std::regex_match(tensor_name, pattern_ssm_beta)) {
++                    std::regex_match(tensor_name, pattern_ssm_g) || std::regex_match(tensor_name, pattern_ssm_beta)) {
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+             }
+             if (std::regex_match(tensor_name, pattern_attn_kv_b_weight) || std::regex_match(tensor_name, pattern_kda_conv1d)) {
+@@ -604,7 +606,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+             }
+         }
+-        if (is_dsv4 || is_glm5_next) {
++        if (is_dsv4 || is_glm5_next || is_kimi_k31) {
+             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+                     std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
+@@ -720,7 +722,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+ 
+     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
+     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+-        if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
++        if ((is_glm5_next || is_kimi_k31) && std::regex_match(tensor_name, pattern_r_cache)) {
+             // the conv state holds the q, k and v windows one after the other
+             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
+             const int64_t conv_state_size = (hparams.ssm_d_conv - 1) * d_inner;
+@@ -731,7 +733,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             }
+             return {{conv_state_size, 3}};
+         }
+-        if (is_glm5_next && (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
++        if ((is_glm5_next || is_kimi_k31) && (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
+                 std::regex_match(tensor_name, pattern_spgb_cache))) {
+             // replay pending inputs, per token: k [S_k, H], v [S_v, H], then the gates [S_v, H] and the betas (in element 0)
+             const int64_t d_inner = hparams.n_head(il) * hparams.n_embd_head_kda;
+@@ -855,14 +857,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+ 
+     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
+         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
+-        if (is_glm5_next && hparams.is_recr(il)) {
++        if ((is_glm5_next || is_kimi_k31) && hparams.is_recr(il)) {
+             // KDA, each device holds whole heads
+             const int64_t head_dim        = hparams.n_embd_head_kda;
+             const int64_t blck_size_perf  = std::lcm(blck_size, 128);
+             const int64_t granularity_qkv = std::lcm(blck_size_perf, head_dim);
+             if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight) ||
+                     std::regex_match(tensor_name, pattern_kda_conv1d) || std::regex_match(tensor_name, pattern_kda_gate_b) ||
+-                    std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_attn_out_weight)) {
++                    std::regex_match(tensor_name, pattern_ssm_g) || std::regex_match(tensor_name, pattern_ssm_dt) ||
++                    std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                 return {granularity_qkv};
+             }
+             if (std::regex_match(tensor_name, pattern_ssm_a) || std::regex_match(tensor_name, pattern_ssm_beta)) {
+@@ -881,17 +884,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             if (std::regex_match(tensor_name, pattern_s_cache)) {
+                 return {granularity_qkv * head_dim};
+             }
+-        } else if (is_glm5_next) {
+-            // MLA, each device holds whole heads
+-            // an even number of heads per device, the HIP tile FA kernel for D=512 needs an even GQA ratio
+-            const int64_t granularity_head = std::lcm(std::lcm(hparams.n_embd_head_v_mla(), blck_size) / hparams.n_embd_head_v_mla(), int64_t(2));
+-            if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
++        } else if (is_glm5_next || is_kimi_k31) {
++            // MLA, each device holds whole heads (even heads/dev when n_head >= 2*n_devices, else >= 1 head/dev for small test models)
++            const int64_t min_heads_per_dev = (int64_t(hparams.n_head(il)) >= int64_t(2 * ud->n_devices)) ? int64_t(2) : int64_t(1);
++            const int64_t granularity_head  = std::lcm(std::lcm(hparams.n_embd_head_v_mla(), blck_size) / hparams.n_embd_head_v_mla(), min_heads_per_dev);
++            if (std::regex_match(tensor_name, pattern_attn_q_b_weight) || std::regex_match(tensor_name, pattern_q_weight)) {
+                 return {granularity_head * hparams.n_embd_head_k_mla()};
+             }
+             if (std::regex_match(tensor_name, pattern_attn_kv_b_weight)) {
+                 return {granularity_head};
+             }
+-            if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
++            if (std::regex_match(tensor_name, pattern_attn_out_weight) || std::regex_match(tensor_name, pattern_attn_gate_weight)) {
+                 return {granularity_head * hparams.n_embd_head_v_mla()};
+             }
+         } else if (hparams.is_recr(il)) {
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index db30860..4a9991f 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -910,8 +910,22 @@ struct llama_moe_cache::impl {
+             write_trace(il, n_used);
+         }
+ 
+-        // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
+-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
++        // FreeToken batch-adaptive CPU/DMA miss co-execution share q*(M, n_tokens):
++        //   n_tokens == 1        : full configured cpu_share (e.g. 0.42 on EPYC 7543 Zen 3 + 4x3090)
++        //   2 <= n_tokens <= 4   : 0.78x cpu_share (D-cut verify window: CPU AVX2 scales slightly sublinearly with T)
++        //   5 <= n_tokens <= 8   : 0.45x cpu_share
++        //   n_tokens > 8 (prefill): 0 (batched GPU Tensor Cores vastly outrun CPU IQ2_XXS during prefill!)
++        const int64_t n_tok_batch = sel->src[0]->ne[1];
++        uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
++        if (share_q > 0) {
++            if (n_tok_batch > 8) {
++                share_q = 0;
++            } else if (n_tok_batch > 4) {
++                share_q = (share_q * 45u) / 100u;
++            } else if (n_tok_batch > 1) {
++                share_q = (share_q * 78u) / 100u;
++            }
++        }
+         auto n_cpu = [&](size_t n_miss) {
+             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
+             l.cpu_acc = acc & 0xffff;
+diff --git a/src/models/kimi-k31.cpp b/src/models/kimi-k31.cpp
+index 62719ba..52ae220 100644
+--- a/src/models/kimi-k31.cpp
++++ b/src/models/kimi-k31.cpp
+@@ -1,6 +1,8 @@
+ #include "models.h"
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ #include "llama-memory-recurrent.h"
+ #include "llama-memory-hybrid-idx.h"
+ 
+@@ -216,9 +218,21 @@ static ggml_tensor * kimi_k31_situ(ggml_context * ctx0, ggml_tensor * gate, ggml
+ // layout is [n_embd, n_ckpt, n_tokens]: rms_norm reduces over ne0, dsv4_hc_pre over ne1
+ // append the new checkpoint, do not re-fold the whole chain
+ void llama_model_kimi_k31::graph::res_push(ggml_tensor * cur, int64_t n_embd, int64_t n_tokens) {
++    static const bool fast_res_norm = []() {
++        const char * s = std::getenv("LLAMA_KIMI_FAST_RES_NORM");
++        return s ? (std::atoi(s) != 0) : true;
++    }();
+     ggml_tensor * ckpt = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+     resi_stack = resi_stack ? ggml_concat(ctx0, resi_stack, ckpt, 1) : ckpt;
++    // Cache normalized checkpoint bank for small ubatches (<=16 tokens) to avoid 163 repeated
++    // full-stack rms_norm launches per decode/verify step without expanding large-ubatch prefill memory.
++    if (fast_res_norm && n_tokens <= 16) {
++        ggml_tensor * ckpt_n = ggml_rms_norm(ctx0, ckpt, hparams.f_norm_rms_eps);
++        resi_stack_norm = resi_stack_norm
++            ? ggml_concat(ctx0, resi_stack_norm, ckpt_n, 1)
++            : ckpt_n;
++    }
+ }
+ 
+ ggml_tensor * llama_model_kimi_k31::graph::res_mix(ggml_tensor * cur, ggml_tensor * score_w,
+@@ -232,9 +246,14 @@ ggml_tensor * llama_model_kimi_k31::graph::res_mix(ggml_tensor * cur, ggml_tenso
+ 
+     ggml_tensor * src = resi_stack;   // [n_embd, n_ckpt, n_tokens]
+ 
+-    // one rms_norm scores all checkpoints at once
++    // one rms_norm scores all checkpoints at once (or reuses graph-owned normalized bank when <=16 tokens)
+     // note: the scores use the normalized values, but the sum below uses the raw ones
+-    ggml_tensor * sc_src = ggml_rms_norm(ctx0, src, eps);
++    ggml_tensor * sc_src = (resi_stack_norm &&
++                            resi_stack_norm->ne[0] == src->ne[0] &&
++                            resi_stack_norm->ne[1] == n_ckpt &&
++                            resi_stack_norm->ne[2] == n_tokens)
++        ? resi_stack_norm
++        : ggml_rms_norm(ctx0, src, eps);
+     sc_src = ggml_mul(ctx0, sc_src, score_w);
+     sc_src = ggml_sum_rows(ctx0, sc_src);                          // [1, n_ckpt, n_tokens]
+     sc_src = ggml_reshape_2d(ctx0, sc_src, n_ckpt, n_tokens);
+@@ -306,6 +325,12 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
+     const int64_t  n_embd_latent = hparams.n_expert_latent > 0 ? hparams.n_expert_latent : n_embd;
+ 
+     ggml_tensor * prev_sel = nullptr;
++    // Windowed Inferact/Kimi-K3.1-Pro-DSpark (DSparkDraftModel) specifies auxiliary_stream="attn_res" (RES_MIX=1);
++    // preview MLA specifies "prefix" (RES_MIX=0). Evaluated per-process via LLAMA_KIMI_DSPARK_RES_MIX (default 1).
++    static const bool dspark_use_res_mix = []() {
++        const char * s = std::getenv("LLAMA_KIMI_DSPARK_RES_MIX");
++        return s ? (std::atoi(s) != 0) : true;
++    }();
+ 
+     for (int il = 0; il < n_layer; ++il) {
+         const auto & layer = model.layers[il];
+@@ -317,6 +342,12 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
+         cur = use_attn_res ? res_mix(prefix_sum, layer.attn_res_score, n_tokens, il)
+                            : prefix_sum;
+ 
++        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++            res->t_layer_inp[il] = dspark_use_res_mix ? cur : prefix_sum;
++            cb(res->t_layer_inp[il], "layer_inp", il);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
++        }
++
+         bool banked = false;
+         if (use_attn_res && (uint32_t) il % res_bs == 0) {
+             res_push(prefix_sum, n_embd, n_tokens);  // banks the RAW layer input, not `cur`
+@@ -367,9 +398,13 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
+     cur = inpL;
+ 
+     // final mix, then narrow to the output tokens
+-    if (use_attn_res) {
+-        cur = res_mix(cur, model.output_res_score, n_tokens, -1);
++    ggml_tensor * post_res_final = use_attn_res ? res_mix(cur, model.output_res_score, n_tokens, -1) : cur;
++    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
++        res->t_layer_inp[n_layer] = dspark_use_res_mix ? post_res_final : inpL;
++        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
++        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+     }
++    cur = post_res_final;
+     if (inp_out_ids) {
+         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+     }
+diff --git a/src/models/models.h b/src/models/models.h
+index 128722e..082ff84 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3335,7 +3335,8 @@ struct llama_model_kimi_k31 : public llama_model_base {
+         graph(const llm_graph_params & params);
+ 
+         // Cross-layer residual attention (kimi-k3's `_apply_attn_res`).
+-        ggml_tensor * resi_stack = nullptr;
++        ggml_tensor * resi_stack      = nullptr;
++        ggml_tensor * resi_stack_norm = nullptr;
+ 
+         void          res_push(ggml_tensor * cur, int64_t n_embd, int64_t n_tokens);
+         ggml_tensor * res_mix(ggml_tensor * cur, ggml_tensor * score_w,

@@ -72,12 +72,18 @@ swap stays off after a reboot. Keep at least 19 GiB of host memory available aft
 
 ### 3. Build for both architectures
 
-One build must run on both card families. Build real `sm_86` and `sm_120a` images and no PTX, so that no card
-compiles kernels at load time:
+One build must run on both card families. From the repository root, run the end-to-end builder (clones `llama.cpp` at `b80ec40d`, applies `base-patches/0001..0009` + the Blackwell patch stack + `csrc/` headers, builds `llama-server`, and compiles `libk31_strata_direct.so` with real `sm_86` and `sm_120a` cubins and zero PTX):
+
+```bash
+# Weaver v0.15-blackwell (use --target blackwell for v0.16)
+./scripts/build-from-source.sh --target blackwell-v015
+```
+
+To rebuild only `libk31_strata_direct.so` against an existing patched `llama.cpp` tree:
 
 ```bash
 export K31_CUDA_ARCHS='86;120a'
-CUDA_VISIBLE_DEVICES="" kimi-strata-direct/scripts/build.sh
+CUDA_VISIBLE_DEVICES="" LLAMA_SRC=<path-to-patched-llama-cpp> blackwell/kimi-strata-direct/scripts/build.sh
 ```
 
 `build.sh` hides the GPUs while it builds. The launcher passes the same `K31_CUDA_ARCHS` to the llama.cpp

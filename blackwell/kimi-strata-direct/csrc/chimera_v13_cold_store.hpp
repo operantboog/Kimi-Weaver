@@ -558,7 +558,9 @@ private:
         if (statfs(options.backing_directory.c_str(), &fs) || access(options.backing_directory.c_str(), W_OK | X_OK)) return false;
         const bool huge = fs.f_type == HUGETLBFS_MAGIC;
         if ((!huge && fs.f_type != TMPFS_MAGIC) || (huge && size_t(fs.f_bsize) != alignment)) return false;
-        const auto path = options.backing_directory / "strata616.cold";
+        const size_t n_exp = layout_.layers.empty() ? size_t(model_experts) : layout_.layers[0].widths.size();
+        const std::string backing_name = (n_exp > model_experts) ? ("strata" + std::to_string(n_exp) + ".cold") : "strata616.cold";
+        const auto path = options.backing_directory / backing_name;
         const auto seal = options.manifest.string() + ".seal";
         const auto layout_digest = digest_hex(k31vault::SHA256::hash(identity.data(), identity.size()));
         const std::string backing = huge ? "hugetlbfs" : "tmpfs";

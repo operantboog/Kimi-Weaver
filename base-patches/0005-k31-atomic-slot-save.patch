@@ -1,0 +1,67 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -34,6 +34,12 @@
+ #include <random>
+ #include <utility>
+ #include <fstream>
++
++#if defined(__linux__)
++#include <fcntl.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++#endif
+ 
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+@@ -3232,6 +3238,30 @@
+                         break;
+                     }
+ 
++#if defined(__linux__)
++                    const std::filesystem::path destination(filepath);
++                    const auto directory = destination.parent_path();
++                    struct statvfs space = {};
++                    const size_t target_bytes = llama_state_seq_get_size(ctx_tgt, slot->id) + packed.size() + 64;
++                    if (statvfs(directory.c_str(), &space) != 0 || space.f_frsize == 0 ||
++                        (target_bytes - 1) / space.f_frsize >= space.f_bavail) {
++                        send_error(task, "Insufficient space to save slot", ERROR_TYPE_SERVER);
++                        break;
++                    }
++                    struct temporary_slot {
++                        std::string path;
++                        ~temporary_slot() { if (!path.empty()) std::remove(path.c_str()); }
++                    } staged{(directory / ".k31-tmp-XXXXXX").string()};
++                    const int temp_fd = mkstemp(staged.path.data());
++                    if (temp_fd < 0) {
++                        staged.path.clear();
++                        send_error(task, "Unable to create temporary slot", ERROR_TYPE_SERVER);
++                        break;
++                    }
++                    close(temp_fd);
++                    filepath = staged.path;
++#endif
++
+                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+                     const size_t nwrite = llama_state_seq_save_file(
+                         ctx_tgt, filepath.c_str(), slot->id,
+@@ -3267,6 +3297,19 @@
+                         }
+                         nwrite_policy = sizeof(footer);
+                     }
++
++#if defined(__linux__)
++                    const int saved_fd = open(filepath.c_str(), O_RDONLY | O_CLOEXEC);
++                    const bool synced = saved_fd >= 0 && fsync(saved_fd) == 0;
++                    if (saved_fd >= 0) {
++                        close(saved_fd);
++                    }
++                    if (!synced || std::rename(filepath.c_str(), destination.c_str()) != 0) {
++                        send_error(task, "Unable to publish complete slot", ERROR_TYPE_SERVER);
++                        break;
++                    }
++                    staged.path.clear();
++#endif
+ 
+                     const int64_t t_end = ggml_time_us();
+                     const double t_save_ms = (t_end - t_start) / 1000.0;

@@ -1,0 +1,440 @@
+--- a/ggml/src/ggml-cuda/CMakeLists.txt
++++ b/ggml/src/ggml-cuda/CMakeLists.txt
+@@ -12,6 +12,8 @@
+         PATH_SUFFIXES lib/x64
+     )
+ endif()
++
++option(GGML_CUDA_K31_SELECTED_Q8_MLA "Enable experimental sm86 selected-row Q8 MLA" OFF)
+ 
+ find_package(CUDAToolkit)
+ 
+@@ -116,6 +118,15 @@
+     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
+ 
+     file(GLOB   GGML_SOURCES_CUDA "*.cu")
++    if (GGML_CUDA_K31_SELECTED_Q8_MLA)
++        if (NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^86(-real)?$")
++            message(FATAL_ERROR "Selected-row Q8 MLA requires CMAKE_CUDA_ARCHITECTURES=86 or 86-real")
++        endif()
++    else()
++        list(REMOVE_ITEM GGML_SOURCES_CUDA
++             "${CMAKE_CURRENT_SOURCE_DIR}/k31_sparse_mla_q8.cu"
++             "${CMAKE_CURRENT_SOURCE_DIR}/k31_sparse_ggml.cu")
++    endif()
+     file(GLOB   SRCS "template-instances/mmq*.cu")
+     list(APPEND GGML_SOURCES_CUDA ${SRCS})
+     file(GLOB   SRCS "template-instances/mmf*.cu")
+@@ -130,6 +141,12 @@
+                             )
+ 
+     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
++    if (GGML_CUDA_K31_SELECTED_Q8_MLA)
++        target_compile_definitions(ggml-cuda PRIVATE K31_SELECTED_Q8_MLA=1)
++        # Preserve finite values and FP32 arithmetic in this experimental path.
++        set_source_files_properties(k31_sparse_mla_q8.cu k31_sparse_ggml.cu
++            PROPERTIES COMPILE_OPTIONS "--ftz=false;--prec-div=true;--prec-sqrt=true")
++    endif()
+ 
+     if (GGML_CUDA_GRAPHS)
+         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -4,6 +4,9 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
++#ifdef K31_SELECTED_Q8_MLA
++#include "k31_sparse_ggml.cuh"
++#endif
+ 
+ #if !defined(GGML_USE_MUSA)
+ 
+@@ -801,6 +804,9 @@
+ 
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
++#ifdef K31_SELECTED_Q8_MLA
++    if (k31_sparse_ggml_eligible(device, dst)) return k31_sparse_ggml_allocation(dst);
++#endif
+ 
+     const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+@@ -837,6 +843,12 @@
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++#ifdef K31_SELECTED_Q8_MLA
++    if (k31_sparse_ggml_eligible(ctx.device, dst)) {
++        k31_sparse_ggml_run(ctx, dst);
++        return;
++    }
++#endif
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+--- /dev/null
++++ b/ggml/src/ggml-cuda/k31_sparse_ggml.cu
+@@ -0,0 +1,53 @@
++#include "k31_sparse_ggml.cuh"
++#include "k31_sparse_mla_q8.cuh"
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++namespace {
++size_t pad(size_t x) { return (x+255)&~size_t(255); }
++int capacity(const ggml_tensor* d) { return int(std::min<int64_t>(d->src[1]->ne[1],ggml_get_op_params_i32(d,4))); }
++size_t metadata_bytes(const ggml_tensor* d) {
++    size_t t=size_t(d->src[0]->ne[1]);return pad(t*capacity(d)*sizeof(int32_t))+2*pad(t*sizeof(int32_t));
++}
++}
++bool k31_sparse_ggml_eligible(int device,const ggml_tensor* d) {
++    if(!d || d->op!=GGML_OP_FLASH_ATTN_EXT || d->type!=GGML_TYPE_F32 || !ggml_is_contiguous(d))return false;
++    int cc=ggml_cuda_info().devices[device].cc;
++    if(cc!=GGML_CUDA_CC_AMPERE_GA10X)return false;
++    const auto* q=d->src[0];const auto* k=d->src[1];const auto* v=d->src[2];const auto* m=d->src[3];
++    if(!q || !k || !v || !m || d->src[4] || d->src[5] || ggml_flash_attn_ext_has_indexed_bias(d))return false;
++    bool alias=v->view_src && (v->view_src==k || (v->view_src==k->view_src && v->view_offs==k->view_offs));
++    float params[3];std::memcpy(params,d->op_params,sizeof(params));
++    if(!std::isfinite(params[0]) || params[1]!=0 || params[2]!=0 || !alias)return false;
++    if(q->type!=GGML_TYPE_F32 || k->type!=GGML_TYPE_Q8_0 || v->type!=GGML_TYPE_Q8_0 || m->type!=GGML_TYPE_F16)return false;
++    if(q->ne[0]!=576 || k->ne[0]!=576 || v->ne[0]!=512 || q->ne[1]<1 || q->ne[1]>16 || q->ne[2]<1 || q->ne[2]>192)return false;
++    if(q->ne[3]!=1 || k->ne[2]!=1 || k->ne[3]!=1 || v->ne[2]!=1 || v->ne[3]!=1)return false;
++    if(k->ne[1]<1 || k->ne[1]>262144 || v->ne[1]!=k->ne[1] || k->nb[0]!=34 || v->nb[0]!=34 || k->nb[1]<612 || v->nb[1]!=k->nb[1])return false;
++    if(q->nb[0]!=sizeof(float) || q->nb[1]%4 || q->nb[2]%4 || k->nb[1]%2)return false;
++    if(m->ne[0]!=k->ne[1] || m->ne[1]<q->ne[1] || m->ne[2]!=1 || m->ne[3]!=1 || m->nb[0]!=2 || m->nb[1]%2)return false;
++    if(d->ne[0]!=512 || d->ne[1]!=q->ne[2] || d->ne[2]!=q->ne[1] || d->ne[3]!=1)return false;
++    int cap=capacity(d);return cap>0 && cap<=2048;
++}
++size_t k31_sparse_ggml_allocation(const ggml_tensor* d) {
++    return ggml_nbytes(d)+255+metadata_bytes(d)+k31_sparse::workspace_layout(int(d->src[0]->ne[1]),int(d->src[0]->ne[2]),capacity(d)).bytes;
++}
++void k31_sparse_ggml_run(ggml_backend_cuda_context& ctx,ggml_tensor* d) {
++    const auto* q=d->src[0];const auto* k=d->src[1];const auto* m=d->src[3];
++    const int t=int(q->ne[1]),h=int(q->ne[2]),cap=capacity(d);
++    char* extra=reinterpret_cast<char*>(pad(reinterpret_cast<uintptr_t>(d->data)+ggml_nbytes(d)));
++    auto* indices=reinterpret_cast<int32_t*>(extra);extra+=pad(size_t(t)*cap*4);
++    auto* counts=reinterpret_cast<int32_t*>(extra);extra+=pad(size_t(t)*4);
++    auto* status=reinterpret_cast<uint32_t*>(extra);extra+=pad(size_t(t)*4);
++    k31_sparse::Args a;
++    a.cache=k->data;a.query=static_cast<const float*>(q->data);a.indices=indices;a.counts=counts;
++    a.additive_mask=m->data;a.mask_token_stride=m->nb[1]/2;a.output=static_cast<float*>(d->data);a.status=status;
++    a.tokens=t;a.heads=h;a.selected_capacity=cap;a.context_capacity=int(k->ne[1]);a.cache_row_bytes=k->nb[1];
++    a.query_token_stride=q->nb[1]/4;a.query_head_stride=q->nb[2]/4;
++    a.output_head_stride=d->nb[1]/4;a.output_token_stride=d->nb[2]/4;
++    std::memcpy(&a.scale,d->op_params,sizeof(float));
++    // The dense graph mask already contains causal/sequence visibility; default
++    // position ctx-1 adds no second, potentially incorrect physical-position mask.
++    CUDA_CHECK(k31_sparse::compact_mask(m->data,a.mask_token_stride,t,a.context_capacity,cap,indices,counts,ctx.stream()));
++    CUDA_CHECK(k31_sparse::launch(a,extra,k31_sparse::workspace_layout(t,h,cap).bytes,ctx.stream()));
++}
+--- /dev/null
++++ b/ggml/src/ggml-cuda/k31_sparse_ggml.cuh
+@@ -0,0 +1,5 @@
++#pragma once
++#include "common.cuh"
++bool k31_sparse_ggml_eligible(int device, const ggml_tensor* dst);
++size_t k31_sparse_ggml_allocation(const ggml_tensor* dst);
++void k31_sparse_ggml_run(ggml_backend_cuda_context& ctx, ggml_tensor* dst);
+--- /dev/null
++++ b/ggml/src/ggml-cuda/k31_sparse_mla_q8.cu
+@@ -0,0 +1,212 @@
++#include "k31_sparse_mla_q8.cuh"
++#include "sparse_contract.hpp"
++#include <cuda_fp16.h>
++#include <cuda_bf16.h>
++#include <math_constants.h>
++#include <cmath>
++#include <limits>
++
++namespace k31_sparse {
++namespace {
++constexpr size_t align256(size_t n) { return (n + 255) & ~size_t(255); }
++__device__ int ctxlen(const Args& a) { return a.context_length ? *a.context_length : a.context_capacity; }
++__device__ long long position(const Args& a, int t, int ctx) {
++    return a.positions ? a.positions[t] : (a.position0 ? static_cast<long long>(*a.position0) + t : ctx - 1);
++}
++__device__ bool active(const Args& a,int t) {
++    int ctx=ctxlen(a);long long p=position(a,t,ctx);
++    return k31_sparse_contract::active(ctx,a.context_capacity,p,a.active_min_position,a.active_max_position);
++}
++__device__ int live_count(const Args& a,int t) {
++    long long n=a.implicit_dense ? position(a,t,ctxlen(a))+1 : (a.counts ? a.counts[t] : a.selected_capacity);
++    return n<0 ? 0 : (n>a.selected_capacity ? a.selected_capacity : int(n));
++}
++__global__ void initialize(Args a) {
++    int t=blockIdx.x, c=threadIdx.x;
++    if(!active(a,t))return;
++    int ctx=ctxlen(a); long long pos=position(a,t,ctx);
++    long long n=a.implicit_dense ? pos+1 : (a.counts ? a.counts[t] : a.selected_capacity);
++    if(c==0) a.status[t]=(!k31_sparse_contract::metadata_valid(ctx,a.context_capacity,pos,n,a.selected_capacity) ? bad_metadata : ok) | (a.input_status ? a.input_status[t] : 0);
++    __syncthreads();
++    for(int i=c;i<a.heads*DK;i+=blockDim.x) {
++        float x=a.query[size_t(t)*a.query_token_stride+size_t(i/DK)*a.query_head_stride+i%DK];
++        if(!isfinite(x) || fabsf(x)>65504.0f) atomicOr(a.status+t,uint32_t(numeric_range));
++    }
++}
++__global__ void gather(Args a, __half* rows, uint8_t* valid) {
++    int s=blockIdx.x,t=blockIdx.y,c=threadIdx.x;
++    if(!active(a,t))return;
++    __shared__ int index;
++    if(c==0) {
++        int ctx=ctxlen(a), n=a.counts ? a.counts[t] : a.selected_capacity;
++        int idx=a.implicit_dense ? s : ((s<n && n>=0 && n<=a.selected_capacity) ? a.indices[size_t(t)*a.selected_capacity+s] : -1);
++        bool keep=ctx>=0 && ctx<=a.context_capacity && k31_sparse_contract::row_visible(idx,ctx,position(a,t,ctx));
++        if(keep && !a.implicit_dense)keep=k31_sparse_contract::first_occurrence(a.indices+size_t(t)*a.selected_capacity,s,idx);
++        if(keep && a.additive_mask) {
++            float m=__half2float(static_cast<const __half*>(a.additive_mask)[size_t(t)*a.mask_token_stride+idx]);
++            if(isnan(m) || m==CUDART_INF_F) atomicOr(a.status+t,uint32_t(numeric_range));
++            keep=isfinite(m);
++        }
++        index=keep ? idx : -1;
++        valid[size_t(t)*a.selected_capacity+s]=keep;
++    }
++    __syncthreads();
++    if(index<0)return;
++    __half* dst=rows+(size_t(t)*a.selected_capacity+s)*DK;
++    for(int d=c;d<DK;d+=blockDim.x) {
++        float x=0;
++        if(index>=0) {
++            const Q8Block* row=reinterpret_cast<const Q8Block*>(static_cast<const char*>(a.cache)+size_t(index)*a.cache_row_bytes);
++            x=__half2float(__ushort_as_half(row[d/32].d))*float(row[d/32].qs[d%32]);
++            if(!isfinite(x) || fabsf(x)>65504.0f) { atomicOr(a.status+t,uint32_t(numeric_range)); x=0; }
++        }
++        dst[d]=__float2half_rn(x);
++    }
++}
++__device__ uint32_t qpair(const Args& a,int t,int h,int d) {
++    if(h>=a.heads) return 0;
++    const float* p=a.query+size_t(t)*a.query_token_stride+size_t(h)*a.query_head_stride+d;
++    __half2_raw raw=__floats2half2_rn(p[0],p[1]);
++    return uint32_t(raw.x) | (uint32_t(raw.y)<<16);
++}
++__device__ uint32_t kpair(const __half* rows,const uint8_t* valid,const Args& a,int t,int s,int d) {
++    return s<a.selected_capacity && valid[size_t(t)*a.selected_capacity+s] ? *reinterpret_cast<const uint32_t*>(rows+(size_t(t)*a.selected_capacity+s)*DK+d) : 0;
++}
++__global__ __launch_bounds__(32) void scores_mma(Args a,const __half* rows,const uint8_t* valid,float* scores) {
++    int t=blockIdx.z, r0=blockIdx.x*16,h0=blockIdx.y*8;
++    if(!active(a,t))return;
++    if(r0>=live_count(a,t))return;
++    int lane=threadIdx.x,g=lane>>2,q=lane&3;
++    float c0=0,c1=0,c2=0,c3=0;
++    #pragma unroll 1
++    for(int d=0;d<DK;d+=16) {
++        uint32_t a0=kpair(rows,valid,a,t,r0+g,d+2*q),a1=kpair(rows,valid,a,t,r0+g+8,d+2*q);
++        uint32_t a2=kpair(rows,valid,a,t,r0+g,d+2*q+8),a3=kpair(rows,valid,a,t,r0+g+8,d+2*q+8);
++        uint32_t b0=qpair(a,t,h0+g,d+2*q),b1=qpair(a,t,h0+g,d+2*q+8);
++        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++            : "+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
++            : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
++    }
++    #pragma unroll
++    for(int r=0;r<2;++r) {
++        int s=r0+g+8*r;
++        if(s>=a.selected_capacity) continue;
++        bool keep=valid[size_t(t)*a.selected_capacity+s];
++        float bias=0;
++        if(keep && a.additive_mask) {
++            int idx=a.implicit_dense ? s : a.indices[size_t(t)*a.selected_capacity+s];
++            bias=__half2float(static_cast<const __half*>(a.additive_mask)[size_t(t)*a.mask_token_stride+idx]);
++        }
++        #pragma unroll
++        for(int j=0;j<2;++j) {
++            int h=h0+2*q+j;
++            float dot=(r==0 ? (j==0?c0:c1) : (j==0?c2:c3));
++            if(h<a.heads) {
++                float score=keep ? dot*a.scale+bias : -CUDART_INF_F;
++                if(keep && !isfinite(score))atomicOr(a.status+t,uint32_t(numeric_range));
++                scores[(size_t(t)*a.heads+h)*a.selected_capacity+s]=score;
++            }
++        }
++    }
++}
++__device__ float warp_max(float x) { for(int i=16;i;i>>=1)x=fmaxf(x,__shfl_xor_sync(0xffffffffu,x,i));return x; }
++__device__ float warp_sum(float x) { for(int i=16;i;i>>=1)x+=__shfl_xor_sync(0xffffffffu,x,i);return x; }
++__global__ void normalize(Args a,float* scores) {
++    __shared__ float reduction[8];
++    int th=blockIdx.x,tid=threadIdx.x,lane=tid&31,warp=tid>>5;
++    if(!active(a,th/a.heads))return;
++    int limit=live_count(a,th/a.heads);
++    float* p=scores+size_t(th)*a.selected_capacity;
++    float m=-CUDART_INF_F;
++    for(int s=tid;s<limit;s+=256)m=fmaxf(m,p[s]);
++    m=warp_max(m);if(lane==0)reduction[warp]=m;__syncthreads();
++    m=warp_max(lane<8?reduction[lane]:-CUDART_INF_F);
++    __syncthreads();
++    float sum=0;
++    for(int s=tid;s<limit;s+=256) { float v=isfinite(m)?expf(p[s]-m):0; p[s]=v;sum+=v; }
++    sum=warp_sum(sum);if(lane==0)reduction[warp]=sum;__syncthreads();
++    sum=warp_sum(lane<8?reduction[lane]:0);
++    for(int s=tid;s<limit;s+=256)p[s]=sum>0?p[s]/sum:0;
++}
++__global__ void weighted_value(Args a,const __half* rows,const float* probabilities) {
++    int t=blockIdx.y,h=blockIdx.x,d=threadIdx.x;
++    if(!active(a,t))return;
++    float* out=a.output+size_t(t)*a.output_token_stride+size_t(h)*a.output_head_stride;
++    if(a.status[t]) { out[d]=CUDART_NAN_F;return; }
++    const float* p=probabilities+(size_t(t)*a.heads+h)*a.selected_capacity;
++    float v=0;
++    int limit=live_count(a,t);
++    for(int s=0;s<limit;++s)if(p[s]!=0)v=fmaf(p[s],__half2float(rows[(size_t(t)*a.selected_capacity+s)*DK+d]),v);
++    out[d]=v;
++}
++__global__ void compact_kernel(const __half* mask,size_t stride,int ctx,int cap,int32_t* idx,int32_t* cnt) {
++    __shared__ int offsets[8],total;
++    int t=blockIdx.x,tid=threadIdx.x,lane=tid&31,warp=tid>>5;
++    if(tid==0)total=0;
++    __syncthreads();
++    for(int base=0;base<ctx;base+=256) {
++        int j=base+tid;
++        bool keep=j<ctx && __half2float(mask[size_t(t)*stride+j])!=-CUDART_INF_F;
++        unsigned bits=__ballot_sync(0xffffffffu,keep);
++        int rank=__popc(bits & ((1u<<lane)-1));
++        if(lane==0)offsets[warp]=__popc(bits);
++        __syncthreads();
++        if(tid==0) { int n=total;for(int w=0;w<8;++w){int amount=offsets[w];offsets[w]=n;n+=amount;}total=n; }
++        __syncthreads();
++        int p=offsets[warp]+rank;
++        if(keep && p<cap)idx[size_t(t)*cap+p]=j;
++        __syncthreads();
++    }
++    for(int j=total+tid;j<cap;j+=256)idx[size_t(t)*cap+j]=-1;
++    if(tid==0)cnt[t]=total;
++}
++__global__ void dense_kernel(const volatile int32_t* p0,int cap,int ctx,int32_t* idx,int32_t* cnt) {
++    int t=blockIdx.x;long long n=static_cast<long long>(*p0)+t+1;
++    if(threadIdx.x==0)cnt[t]=(n>=0 && n<=ctx)?n:cap+1;
++    for(int j=threadIdx.x;j<cap;j+=blockDim.x)idx[size_t(t)*cap+j]=j<n?j:-1;
++}
++__global__ void append_kernel(const __nv_bfloat16* src,size_t stride,char* cache,size_t rowbytes,const volatile int32_t* p0,int ctx,uint32_t* status) {
++    int t=blockIdx.x,b=blockIdx.y,lane=threadIdx.x;
++    long long row=static_cast<long long>(*p0)+t;
++    if(row<0 || row>=ctx) { if(lane==0)atomicOr(status+t,uint32_t(bad_metadata));return; }
++    float x=__bfloat162float(src[size_t(t)*stride+b*32+lane]);
++    if(!isfinite(x)) { atomicOr(status+t,uint32_t(numeric_range));x=0; }
++    float mx=warp_max(fabsf(x));
++    float scale=mx/127.0f;
++    __half hd=__float2half_rn(scale);
++    if(!isfinite(__half2float(hd))) { atomicOr(status+t,uint32_t(numeric_range));hd=__float2half_rn(0); }
++    Q8Block* out=reinterpret_cast<Q8Block*>(cache+size_t(row)*rowbytes)+b;
++    // Quantize with unrounded scale, matching ggml's Q8_0 reference contract.
++    out->qs[lane]=int8_t(scale>0 ? max(-127,min(127,int(roundf(x/scale)))) : 0);
++    if(lane==0)out->d=__half_as_ushort(hd);
++}
++} // namespace
++WorkspaceLayout workspace_layout(int t,int h,int k) {
++    if(t<1 || t>16 || h<1 || h>192 || k<1 || k>8192)return {0,0,0,0};
++    WorkspaceLayout l{0,align256(size_t(t)*k*DK*2),0,0};
++    l.scores=l.valid+align256(size_t(t)*k);l.bytes=l.scores+align256(size_t(t)*h*k*4);return l;
++}
++cudaError_t launch(const Args& a,void* workspace,size_t bytes,cudaStream_t st) {
++    auto l=workspace_layout(a.tokens,a.heads,a.selected_capacity);
++    if(!l.bytes || !workspace || reinterpret_cast<uintptr_t>(workspace)%256 || bytes<l.bytes || !a.cache || !a.query || (!a.implicit_dense && !a.indices) || !a.output || !a.status || a.context_capacity<1 || a.context_capacity>262144 || a.cache_row_bytes<ROW_BYTES || a.cache_row_bytes%2 || a.query_head_stride<DK || a.query_token_stride<DK || a.output_head_stride<DV || a.output_token_stride<DV || !std::isfinite(a.scale) || (a.additive_mask && a.mask_token_stride<size_t(a.context_capacity)))return cudaErrorInvalidValue;
++    auto* p=static_cast<char*>(workspace);auto* rows=reinterpret_cast<__half*>(p+l.rows);auto* valid=reinterpret_cast<uint8_t*>(p+l.valid);auto* scores=reinterpret_cast<float*>(p+l.scores);
++    initialize<<<a.tokens,256,0,st>>>(a);
++    gather<<<dim3(a.selected_capacity,a.tokens),128,0,st>>>(a,rows,valid);
++    scores_mma<<<dim3((a.selected_capacity+15)/16,(a.heads+7)/8,a.tokens),32,0,st>>>(a,rows,valid,scores);
++    normalize<<<a.tokens*a.heads,256,0,st>>>(a,scores);
++    weighted_value<<<dim3(a.heads,a.tokens),512,0,st>>>(a,rows,scores);
++    return cudaGetLastError();
++}
++cudaError_t compact_mask(const void* mask,size_t stride,int t,int ctx,int k,int32_t* idx,int32_t* count,cudaStream_t st) {
++    if(!mask || !idx || !count || t<1 || t>16 || ctx<1 || ctx>262144 || k<1 || k>2048 || stride<size_t(ctx))return cudaErrorInvalidValue;
++    compact_kernel<<<t,256,0,st>>>(static_cast<const __half*>(mask),stride,ctx,k,idx,count);return cudaGetLastError();
++}
++cudaError_t dense_indices(const volatile int32_t* p0,int t,int cap,int ctx,int32_t* idx,int32_t* count,cudaStream_t st) {
++    if(!p0 || !idx || !count || t<1 || t>16 || cap<1 || cap>2048 || ctx<1 || ctx>262144)return cudaErrorInvalidValue;
++    dense_kernel<<<t,256,0,st>>>(p0,cap,ctx,idx,count);return cudaGetLastError();
++}
++cudaError_t append_bf16_rows(const void* rows,size_t stride,void* cache,size_t rowbytes,const volatile int32_t* p0,int t,int ctx,uint32_t* status,cudaStream_t st) {
++    if(!rows || !cache || !p0 || !status || stride<DK || rowbytes<ROW_BYTES || rowbytes%2 || t<1 || t>16 || ctx<1 || ctx>262144)return cudaErrorInvalidValue;
++    append_kernel<<<dim3(t,BLOCKS),32,0,st>>>(static_cast<const __nv_bfloat16*>(rows),stride,static_cast<char*>(cache),rowbytes,p0,ctx,status);return cudaGetLastError();
++}
++} // namespace k31_sparse
+--- /dev/null
++++ b/ggml/src/ggml-cuda/k31_sparse_mla_q8.cuh
+@@ -0,0 +1,57 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cuda_runtime_api.h>
++
++namespace k31_sparse {
++constexpr int DK = 576, DV = 512, BLOCKS = 18, ROW_BYTES = 612;
++struct Q8Block { uint16_t d; int8_t qs[32]; };
++static_assert(sizeof(Q8Block) == 34, "ggml Q8_0 ABI");
++enum Status : uint32_t { ok=0, bad_metadata=1, numeric_range=2, selection_overflow=4 };
++
++// Shapes/strides are captured host constants. Metadata and all tensor contents
++// are read on device each invocation. Pointers must remain alive through replay.
++struct Args {
++    const void* cache = nullptr;
++    const float* query = nullptr;
++    const int32_t* indices = nullptr; // [tokens, selected_capacity]
++    const int32_t* counts = nullptr;  // optional [tokens], otherwise capacity
++    const int32_t* context_length = nullptr; // optional scalar, otherwise context_capacity
++    const int32_t* positions = nullptr; // optional [tokens], else *position0 + t
++    const volatile int32_t* position0 = nullptr; // optional scalar, else context_length-1
++    const void* additive_mask = nullptr; // optional F16 [tokens,context_capacity]
++    float* output = nullptr;
++    uint32_t* status = nullptr; // required [tokens], reset every invocation
++    const uint32_t* input_status = nullptr; // optional upstream append errors [tokens]
++    bool implicit_dense = false; // no index list; rows 0..position, capacity up to 8192
++    int active_min_position = 0, active_max_position = 2147483647;
++    int tokens = 0, heads = 0, selected_capacity = 0, context_capacity = 0;
++    size_t cache_row_bytes = ROW_BYTES;
++    size_t query_token_stride = 0, query_head_stride = DK; // float elements
++    size_t output_token_stride = 0, output_head_stride = DV;
++    size_t mask_token_stride = 0; // half elements
++    float scale = 0.07216878364870322f;
++};
++
++// Workspace: half [T,K,576], byte [T,K], float [T,H,K]. No V allocation:
++// its first 512 columns alias the selected K rows. All offsets 256B aligned.
++struct WorkspaceLayout { size_t rows, valid, scores, bytes; };
++WorkspaceLayout workspace_layout(int tokens, int heads, int selected_capacity);
++// Allocation-free and synchronization-free; returns host validation/launch errors.
++// Device semantic errors produce status bits and NaN output, never silent clipping.
++cudaError_t launch(const Args&, void* workspace, size_t bytes, cudaStream_t);
++
++// Adapter helpers. Compaction preserves finite additive masks; -inf is hidden.
++// Overflow sets a count > capacity, making launch fail closed on device.
++cudaError_t compact_mask(const void* mask, size_t mask_token_stride,
++                         int tokens, int context, int capacity,
++                         int32_t* indices, int32_t* counts, cudaStream_t);
++cudaError_t dense_indices(const volatile int32_t* position0, int tokens, int capacity,
++                         int context_capacity, int32_t* indices,
++                         int32_t* counts, cudaStream_t);
++// Q8 append operates on already-normalized BF16 rows; it never reads old rows.
++cudaError_t append_bf16_rows(const void* rows, size_t source_stride,
++                           void* cache, size_t cache_row_bytes,
++                           const volatile int32_t* position0, int tokens,
++                           int context_capacity, uint32_t* status, cudaStream_t);
++} // namespace k31_sparse
+--- /dev/null
++++ b/ggml/src/ggml-cuda/sparse_contract.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include <cstdint>
++#ifdef __CUDACC__
++#define K31_SPARSE_HD __host__ __device__
++#else
++#define K31_SPARSE_HD
++#endif
++namespace k31_sparse_contract {
++K31_SPARSE_HD inline bool metadata_valid(int context,int capacity,long long position,long long count,int selected_capacity) {
++    return context>=0 && context<=capacity && position>=0 && position<capacity && count>=0 && count<=selected_capacity;
++}
++K31_SPARSE_HD inline bool row_visible(int index,int context,long long position) {
++    return index>=0 && index<context && index<=position;
++}
++K31_SPARSE_HD inline bool first_occurrence(const int32_t* indices,int slot,int value) {
++    for(int j=0;j<slot;++j)if(indices[j]==value)return false;
++    return true;
++}
++K31_SPARSE_HD inline bool active(int context,int capacity,long long position,int minimum,int maximum) {
++    return context<0 || context>capacity || position<0 || position>=capacity || (position>=minimum && position<=maximum);
++}
++}
++#undef K31_SPARSE_HD

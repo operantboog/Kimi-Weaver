@@ -1,0 +1,197 @@
+diff --git a/common/parsers/kimi-k3.cpp b/common/parsers/kimi-k3.cpp
+index d2d1f3b..f9d58b1 100644
+--- a/common/parsers/kimi-k3.cpp
++++ b/common/parsers/kimi-k3.cpp
+@@ -1,5 +1,7 @@
+ #include "parsers.h"
+ 
++#include <cstdlib>
++
+ // Kimi K3 - XTML tagged format, built by open_tag/close_tag macros:
+ //   open_tag(t, attrs) = <|open|>t k="v"...<|sep|>   close_tag(t) = <|close|>t<|sep|>
+ //   assistant := [think] [response] [tools] close_tag(message) <|end_of_msg|>
+@@ -39,7 +41,20 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+     };
+ 
+     data.thinking_start_tag = THINK_START;
+-    data.thinking_end_tags  = { THINK_END };
++    data.thinking_end_tags  = { THINK_END, RESP_START };
++
++    // Only change a new assistant turn whose rendered Jinja suffix opens the response.
++    // Keep the model prompt, parser prefix and sampler prefill in sync.
++    const char * empty_think = std::getenv("LLAMA_KIMI_EMPTY_THINK_BLOCK");
++    if (empty_think && std::string_view(empty_think) == "1" && inputs.add_generation_prompt &&
++        !inputs.has_continuation() && data.generation_prompt == MSG_START + RESP_START &&
++        !data.prompt.parts.empty()) {
++        auto & last = data.prompt.parts.back();
++        if (!last.is_input && string_ends_with(last.text, RESP_START)) {
++            last.text.insert(last.text.size() - RESP_START.size(), THINK_START + THINK_END);
++            data.generation_prompt.insert(MSG_START.size(), THINK_START + THINK_END);
++        }
++    }
+ 
+     // per-role message-start delimiters. user/assistant messages only have the role
+     // attribute, so the full opener is used. system and tool messages have more
+@@ -72,9 +87,8 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+         auto start = p.optional(p.literal(MSG_START));
+ 
+         // the think section is always consumed, even with reasoning extraction off:
+-        // the generation prompt ends with open_tag('think'), so it is always present.
+-        // reasoning stops at its own closer, or at the response opener if the model
+-        // skips the closer
++        // the generation prompt may open thinking, close an empty thought, or
++        // start the response directly. Thinking stops at the closer or response opener.
+         auto think_body = extract_reasoning ? p.reasoning(p.until_one_of({ THINK_END, RESP_START })) :
+                                               p.content(p.until_one_of({ THINK_END, RESP_START }));
+ 
+diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
+index 2474765..daab9dd 100644
+--- a/common/reasoning-budget.cpp
++++ b/common/reasoning-budget.cpp
+@@ -75,7 +75,7 @@ static const char * common_reasoning_budget_name(const struct llama_sampler * /*
+     return "reasoning-budget";
+ }
+ 
+-static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_token token) {
++static void common_reasoning_budget_accept_impl(struct llama_sampler * smpl, llama_token token, bool prefill) {
+     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+ 
+     switch (ctx->state) {
+@@ -140,8 +140,9 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+             // track the end sequence within forced_tokens so it is also reported on DONE
+             const int32_t match = ctx->end_matcher.advance(token);
+             ctx->force_pos++;
+-            // an end tag that is already in the prompt (e.g. "<think></think>") also ends forcing
+-            if (match >= 0 || ctx->force_pos >= ctx->forced_tokens.size()) {
++            // A prefilled closer can end a zero-budget block. During generation,
++            // emit the full forced transition even if a natural closer occurs inside it.
++            if ((prefill && match >= 0) || ctx->force_pos >= ctx->forced_tokens.size()) {
+                 ctx->state = REASONING_BUDGET_DONE;
+                 ctx->end_match = match;
+                 COM_TRC("%s", "forced sequence complete, done\n");
+@@ -168,6 +169,14 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+     }
+ }
+ 
++static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_token token) {
++    common_reasoning_budget_accept_impl(smpl, token, false);
++}
++
++void common_reasoning_budget_accept_prefill(struct llama_sampler * smpl, llama_token token) {
++    common_reasoning_budget_accept_impl(smpl, token, true);
++}
++
+ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+ 
+diff --git a/common/reasoning-budget.h b/common/reasoning-budget.h
+index 6e55848..7f6ba7b 100644
+--- a/common/reasoning-budget.h
++++ b/common/reasoning-budget.h
+@@ -41,6 +41,9 @@ struct llama_sampler * common_reasoning_budget_init(
+         int32_t                           budget,
+         common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
+ 
++// Feed prompt tokens, allowing an already closed block to end forcing.
++void common_reasoning_budget_accept_prefill(struct llama_sampler * smpl, llama_token token);
++
+ common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
+ 
+ // The end sequence that transitioned the sampler to DONE, or nullptr if none
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index dbe999c..f6824b7 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -465,7 +465,7 @@ struct common_sampler {
+         if (rbudget) {
+             llama_sampler_reset(rbudget);
+             for (const auto & tok : rbudget_prefill_tokens) {
+-                llama_sampler_accept(rbudget, tok);
++                common_reasoning_budget_accept_prefill(rbudget, tok);
+             }
+         }
+ 
+@@ -670,7 +670,7 @@ struct common_sampler * common_sampler_init(
+             params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
+ 
+         for (const auto & token : prefill_tokens) {
+-            llama_sampler_accept(rbudget, token);
++            common_reasoning_budget_accept_prefill(rbudget, token);
+             LOG_DBG("%s: reasoning-budget accepted prefill token (%d)\n", __func__, token);
+         }
+     }
+diff --git a/tests/test-reasoning-budget.cpp b/tests/test-reasoning-budget.cpp
+index a50a108..b9c07da 100644
+--- a/tests/test-reasoning-budget.cpp
++++ b/tests/test-reasoning-budget.cpp
+@@ -322,8 +322,8 @@ static void test_reasoning_budget_end_match() {
+ 
+         auto * sampler = common_reasoning_budget_init(nullptr, start, end_nl, {103, 101}, 0, REASONING_BUDGET_IDLE);
+ 
+-        llama_sampler_accept(sampler, 100); // FORCING
+-        llama_sampler_accept(sampler, 101); // end tag from the prompt, DONE
++        common_reasoning_budget_accept_prefill(sampler, 100); // FORCING
++        common_reasoning_budget_accept_prefill(sampler, 101); // end tag from the prompt, DONE
+         GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+ 
+         const llama_tokens * matched = common_reasoning_budget_get_end_match(sampler);
+@@ -333,6 +333,22 @@ static void test_reasoning_budget_end_match() {
+         llama_sampler_free(sampler);
+     }
+ 
++    // An early natural closer does not interrupt a forced transition into the response.
++    {
++        const std::vector<llama_tokens> ends = {{101}, {103, 104}};
++        const llama_tokens forced = {102, 101, 103, 104};
++        auto * sampler = common_reasoning_budget_init(nullptr, start, ends, forced, 0, REASONING_BUDGET_FORCING);
++
++        for (auto token : forced) {
++            GGML_ASSERT(common_reasoning_budget_get_forced_token(sampler) == token);
++            llama_sampler_accept(sampler, token);
++        }
++        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
++        const auto * matched = common_reasoning_budget_get_end_match(sampler);
++        GGML_ASSERT(matched && *matched == ends.back());
++        llama_sampler_free(sampler);
++    }
++
+     // forced_tokens not ending with a known end sequence records nothing
+     {
+         auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102}, 0, REASONING_BUDGET_FORCING);
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index 6ff6ce5..b40d592 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -365,7 +365,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+ 
+     add((new field_json("reasoning_budget_end_tags"))
+         ->add_alias("reasoning_budget_end_tag")
+-        ->set_desc("Token strings marking the end of the reasoning budget section; the first is forced when the budget expires")
++        ->set_desc("Token strings marking the end of the reasoning budget section; the first supplies the forced closer when the budget expires")
+         ->set_handler([&](field_eval_context & ctx, const json & data) {
+             GGML_ASSERT(ctx.vocab != nullptr);
+             ctx.params.sampling.reasoning_budget_end.clear();
+@@ -389,13 +389,20 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+         ->set_handler([&](field_eval_context & ctx, const json & data) {
+             GGML_ASSERT(ctx.vocab != nullptr);
+             if (!ctx.params.sampling.reasoning_budget_end.empty()) {
+-                llama_tokens end_tag = ctx.params.sampling.reasoning_budget_end.front();
++                llama_tokens forced = ctx.params.sampling.reasoning_budget_end.front();
++                // Kimi XTML needs both tags on a forced transition. Keep the natural end
++                // matcher separate so a model-generated thought closer can still stop counting.
++                if (json_value(data, "reasoning_budget_start_tag", std::string()) == "<|open|>think<|sep|>" &&
++                    forced == common_tokenize(ctx.vocab, "<|close|>think<|sep|>", false, true)) {
++                    const auto response_start = common_tokenize(ctx.vocab, "<|open|>response<|sep|>", false, true);
++                    forced.insert(forced.end(), response_start.begin(), response_start.end());
++                }
+                 std::string message = json_value(data, "reasoning_budget_message", std::string());
+                 if (!message.empty()) {
+                     llama_tokens message_tokens = common_tokenize(ctx.vocab, message, false, true);
+-                    end_tag.insert(end_tag.begin(), message_tokens.begin(), message_tokens.end());
++                    forced.insert(forced.begin(), message_tokens.begin(), message_tokens.end());
+                 }
+-                ctx.params.sampling.reasoning_budget_forced = std::move(end_tag);
++                ctx.params.sampling.reasoning_budget_forced = std::move(forced);
+             }
+         }));
+ 

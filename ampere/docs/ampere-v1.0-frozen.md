@@ -63,14 +63,13 @@ For `UBATCH=1024 + TIER_B=6` with `DSpark` on GPU 3, keep **`K31_STRATA_RESERVE_
 
 ## 4. Rebuilding From Source (`sm_86` Only)
 
-1. Check out the frozen tag:
+1. From the repository root, run the end-to-end builder (clones `llama.cpp` at `b80ec40d`, applies `base-patches/0001..0009`, stages the `csrc/` headers into `ggml/src/ggml-cuda/`, applies the Ampere patch chain in order, builds `llama-server`, and compiles `libk31_strata_direct.so` with `CUDA_VISIBLE_DEVICES=""` and zero register spills verified):
    ```bash
-   git checkout ampere-v1.0
-   cd ampere
+   ./scripts/build-from-source.sh --target ampere
    ```
-2. Build `libk31_strata_direct.so` (`sm_86`-only, GPUs hidden):
-   ```bash
-   CUDA_VISIBLE_DEVICES="" LLAMA_SRC=<path-to-patched-llama-cpp> ./kimi-strata-direct/scripts/build.sh
-   ```
-   *(Ensure `CMAKE_CUDA_ARCHITECTURES=86` and `-DCMAKE_CUDA_FLAGS="-Xptxas=-v"` when building `llama-server`.)*
-3. Launch exclusively under `scripts/gpu_lease_gate.py` with `MemorySwapMax=0`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, and `K31_STRATA_RESERVE_GPU3_MB=6150`.
+   Outputs land in `./build/llama.cpp-ampere/build/bin/llama-server` and `./build/ampere/libk31_strata_direct.so`.
+   *(To rebuild only the plugin against an existing patched `llama.cpp` tree, run `CUDA_VISIBLE_DEVICES="" LLAMA_SRC=<path-to-patched-llama-cpp> ./ampere/kimi-strata-direct/scripts/build.sh`.)*
+2. **Running unpruned `896E` models on 1 TB RAM + 4× 24 GB Ampere rigs:**
+   - **Uniform `IQ2_XXS` unpruned `896E` GGUF (via `libk31_strata_direct.so`):** generate `source-index.tsv` with `ampere/kimi-strata-direct/scripts/generate_source_index.py <model-dir> -o source-index.tsv`, then set `K31_STRATA_MOE=1`, `K31_STRATA_LIB=./build/ampere/libk31_strata_direct.so`, `K31_STRATA_DIRECT_COLD_INDEX=<path-to-source-index.tsv>`, `K31_STRATA_MATRYOSHKA_12S=0`, `K31_STRATA_MIXED_ARENA=0`, `K31_STRATA_PAYLOAD_CAP_FROM_PIN=1`, and `K31_STRATA_PIN_GIB=700`.
+   - **Mixed-quant unpruned `896E` GGUF (such as `KarLexAI/Kimi-K3.1-Pro-GGUF` `KLX-IQ2_XXS`, where 87 of 92 layers use `IQ1_S`/`IQ2_S`/`IQ2_XS`/`Q2_K`):** leave `K31_STRATA_MOE` unset and run `./build/llama.cpp-ampere/build/bin/llama-server` directly with `-sm layer -cmoe --moe-cache-mib 48000 --moe-cache-cpu-share 0.35 -ts 25,25,25,25 -c 131072 --flash-attn on -ctk f16 -ctv f16` (tune `--moe-cache-mib` up or down to leave `>= 1 GiB` free VRAM per GPU).
+3. Launch exclusively under `ampere/scripts/gpu_lease_gate.py` with `MemorySwapMax=0`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, and `K31_STRATA_RESERVE_GPU3_MB=6150` (when running the `616E` `DSpark` preset).

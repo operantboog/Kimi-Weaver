@@ -1,0 +1,273 @@
+--- a/src/models/kimi-k31.cpp
++++ b/src/models/kimi-k31.cpp
+@@ -3,6 +3,81 @@
+ #include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
++#include <dlfcn.h>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++
++extern "C" {
++GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
++}
++
++static constexpr uint64_t K31_STRATA_ABI_MAGIC_V10 = 0x4b3331535452563aULL;
++
++struct k31_strata_layer_args_abi {
++    uint64_t            abi_magic;
++    int32_t             il;
++    int32_t             n_expert;
++    int32_t             n_expert_used;
++    float               situ_beta;
++    float               situ_linear_beta;
++    float               weights_scale;
++    int32_t             weights_norm;
++    const ggml_tensor * gate_exps;
++    const ggml_tensor * up_exps;
++    const ggml_tensor * down_exps;
++    const ggml_tensor * exp_probs_b;
++};
++
++using k31_strata_is_enabled_fn = bool (*)(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *);
++
++struct k31_strata_dispatch_table {
++    k31_strata_is_enabled_fn is_enabled = nullptr;
++    ggml_custom3_op_t        custom_op  = nullptr;
++};
++
++static const k31_strata_dispatch_table & get_k31_strata_dispatch() {
++    static const k31_strata_dispatch_table tab = []() {
++        k31_strata_dispatch_table t{};
++        const char * so_path = std::getenv("K31_STRATA_LIB");
++        if (!so_path || !*so_path) {
++            return t;
++        }
++        void * h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
++        if (!h) {
++            LLAMA_LOG_WARN("[K31-Strata] dlopen(%s) failed: %s\n", so_path, dlerror());
++            return t;
++        }
++        t.is_enabled = reinterpret_cast<k31_strata_is_enabled_fn>(dlsym(h, "k31_strata_is_enabled"));
++        t.custom_op  = reinterpret_cast<ggml_custom3_op_t>(dlsym(h, "k31_strata_moe_custom_op"));
++        if (t.is_enabled && t.custom_op) {
++            LLAMA_LOG_INFO("[K31-Strata v10] Loaded multi-GPU SM86/SM89 IMMA + Zen3 BMI2 LatentMoE plugin: %s\n", so_path);
++        }
++        return t;
++    }();
++    return tab;
++}
++
++static k31_strata_layer_args_abi & get_k31_strata_layer_args(const void * storage_key, int il) {
++    struct key_t {
++        const void * ptr;
++        int          il;
++        bool operator==(const key_t & o) const { return ptr == o.ptr && il == o.il; }
++    };
++    struct hash_t {
++        size_t operator()(const key_t & k) const {
++            return std::hash<const void *>{}(k.ptr) ^ (static_cast<size_t>(k.il) * 0x9e3779b97f4a7c15ULL);
++        }
++    };
++    static std::mutex                                                                s_mtx;
++    static std::unordered_map<key_t, std::unique_ptr<k31_strata_layer_args_abi>, hash_t> s_map;
++    std::lock_guard<std::mutex> lk(s_mtx);
++    auto & ptr = s_map[{ storage_key, il }];
++    if (!ptr) {
++        ptr = std::make_unique<k31_strata_layer_args_abi>();
++    }
++    return *ptr;
++}
+ #include "llama-memory-recurrent.h"
+ #include "llama-memory-hybrid-idx.h"
+ 
+@@ -689,36 +764,96 @@
+     ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, identity);
+     cb(logits, "ffn_moe_logits", il);
+ 
+-    ggml_tensor * moe_out = build_moe_ffn(routed_in,
+-        nullptr, // gate_inp unused: the logits above are passed instead
+-        layer.ffn_up_exps,
+-        layer.ffn_gate_exps,
+-        layer.ffn_down_exps,
+-        layer.ffn_exp_probs_b,
+-        hparams.n_expert,
+-        hparams.n_expert_used(),
+-        LLM_FFN_SITU, hparams.expert_weights_norm,
+-        hparams.expert_weights_scale,
+-        (llama_expert_gating_func_type) hparams.expert_gating_func,
+-        il,
+-        logits);
+-    cb(moe_out, "ffn_moe_out", il);
+-
+-    if (layer.ffn_routed_norm) {
+-        moe_out = build_norm(moe_out, layer.ffn_routed_norm, NULL, LLM_NORM_RMS, il);
+-    }
+-    if (layer.ffn_routed_up) {
+-        moe_out = build_lora_mm(layer.ffn_routed_up, moe_out);
+-    }
+-    GGML_UNUSED(n_embd_latent);
+-
++    ggml_tensor * moe_out = nullptr;
++    const auto & strata = get_k31_strata_dispatch();
++    const bool strata_seq_ok =
++        ubatch.equal_seqs() && ubatch.n_seqs > 0 &&
++        (int64_t) ubatch.n_seq_tokens * ubatch.n_seqs == routed_in->ne[1];
++    const bool any_host_exps =
++        (layer.ffn_gate_exps->buffer && ggml_backend_buffer_is_host(layer.ffn_gate_exps->buffer) && !ggml_backend_buffer_is_meta(layer.ffn_gate_exps->buffer)) ||
++        (layer.ffn_up_exps->buffer   && ggml_backend_buffer_is_host(layer.ffn_up_exps->buffer)   && !ggml_backend_buffer_is_meta(layer.ffn_up_exps->buffer)) ||
++        (layer.ffn_down_exps->buffer && ggml_backend_buffer_is_host(layer.ffn_down_exps->buffer) && !ggml_backend_buffer_is_meta(layer.ffn_down_exps->buffer));
++    const bool use_strata_this_layer =
++        il >= 0 && il < 128 && strata.is_enabled && strata.custom_op &&
++        strata.is_enabled(layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps) &&
++        layer.ffn_gate_exps->buffer && ggml_backend_buffer_is_host(layer.ffn_gate_exps->buffer) && !ggml_backend_buffer_is_meta(layer.ffn_gate_exps->buffer) &&
++        layer.ffn_up_exps->buffer   && ggml_backend_buffer_is_host(layer.ffn_up_exps->buffer)   && !ggml_backend_buffer_is_meta(layer.ffn_up_exps->buffer) &&
++        layer.ffn_down_exps->buffer && ggml_backend_buffer_is_host(layer.ffn_down_exps->buffer) && !ggml_backend_buffer_is_meta(layer.ffn_down_exps->buffer);
++    if (!use_strata_this_layer && any_host_exps && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
++        throw std::runtime_error("K31-Strata plugin (K31_STRATA_MOE=1 + K31_STRATA_LIB + IQ2_XXS 3584x3072 experts) is required when expert weights are overridden to host memory under -sm tensor");
++    }
++
++    ggml_tensor * logits_seq = nullptr;
++    if (use_strata_this_layer) {
++        logits_seq = strata_seq_ok
++            ? ggml_reshape_3d(ctx0, logits, hparams.n_expert, ubatch.n_seq_tokens, ubatch.n_seqs)
++            : ggml_reshape_3d(ctx0, logits, hparams.n_expert, 1, routed_in->ne[1]);
++        // WP4-S6: Expand MIRRORED routed_in + logits_seq BEFORE sh_early (PARTIAL) so pre-MoE dense ops + shexp
++        // fuse into a single lockstep dense subgraph + BAR1 AllReduce immediately preceding Strata's MAP_CUSTOM3!
++        ggml_build_forward_expand(gf, routed_in);
++        ggml_build_forward_expand(gf, logits_seq);
++    }
++
++    // Explicitly expand shared expert BEFORE custom routed MoE op so ggml_backend_sched fuses shexp into the pre-MoE GPU subgraph!
++    ggml_tensor * sh_early = nullptr;
+     if (layer.ffn_gate_shexp) {
+         ggml_tensor * g = build_lora_mm(layer.ffn_gate_shexp, identity);
+         ggml_tensor * u = build_lora_mm(layer.ffn_up_shexp,   identity);
+-        ggml_tensor * sh = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+-        sh = build_lora_mm(layer.ffn_down_shexp, sh);
+-        cb(sh, "ffn_shexp", il);
+-        moe_out = ggml_add(ctx0, moe_out, sh);
++        sh_early = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
++        sh_early = build_lora_mm(layer.ffn_down_shexp, sh_early);
++        cb(sh_early, "ffn_shexp", il);
++        ggml_build_forward_expand(gf, sh_early);
++    }
++
++    if (use_strata_this_layer) {
++        auto & a = get_k31_strata_layer_args(layer.ffn_gate_exps->data, il);
++        a.abi_magic        = K31_STRATA_ABI_MAGIC_V10;
++        a.il               = il;
++        a.n_expert         = (int32_t) hparams.n_expert;
++        a.n_expert_used    = (int32_t) hparams.n_expert_used();
++        a.situ_beta        = hparams.situ_beta;
++        a.situ_linear_beta = hparams.situ_linear_beta;
++        a.weights_scale    = hparams.expert_weights_scale;
++        a.weights_norm     = hparams.expert_weights_norm ? 1 : 0;
++        a.gate_exps        = layer.ffn_gate_exps;
++        a.up_exps          = layer.ffn_up_exps;
++        a.down_exps        = layer.ffn_down_exps;
++        a.exp_probs_b      = layer.ffn_exp_probs_b;
++        // Route 100% of batches (equal-seq, unequal multi-seq, and prefill) through Strata so raw build_moe_ffn never touches swizzled weights.
++        // Pass nullptr for src[2] by default (or 7168-dim identity on probed layers when LLAMA_K31_ROUTE_PROBE=1 for Concept B screen).
++        static const bool route_probe = []() {
++            const char * s = std::getenv("LLAMA_K31_ROUTE_PROBE");
++            return s && std::atoi(s) != 0;
++        }();
++        const bool probe_this_layer = route_probe && ((il >= 8 && il <= 11) || (il >= 44 && il <= 47) || (il >= 80 && il <= 83));
++        moe_out = ggml_map_custom3(ctx0, routed_in, logits_seq, probe_this_layer ? identity : nullptr, strata.custom_op, 1, &a);
++    } else {
++        moe_out = build_moe_ffn(routed_in,
++            nullptr, // gate_inp unused: the logits above are passed instead
++            layer.ffn_up_exps,
++            layer.ffn_gate_exps,
++            layer.ffn_down_exps,
++            layer.ffn_exp_probs_b,
++            hparams.n_expert,
++            hparams.n_expert_used(),
++            LLM_FFN_SITU, hparams.expert_weights_norm,
++            hparams.expert_weights_scale,
++            (llama_expert_gating_func_type) hparams.expert_gating_func,
++            il,
++            logits);
++    }
++    cb(moe_out, "ffn_moe_out", il);
++
++    if (layer.ffn_routed_norm) {
++        moe_out = build_norm(moe_out, layer.ffn_routed_norm, NULL, LLM_NORM_RMS, il);
++    }
++    if (layer.ffn_routed_up) {
++        moe_out = build_lora_mm(layer.ffn_routed_up, moe_out);
++    }
++    GGML_UNUSED(n_embd_latent);
++
++    if (sh_early) {
++        moe_out = ggml_add(ctx0, moe_out, sh_early);
+     }
+ 
+     cb(moe_out, "ffn_out", il);
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -9,6 +9,10 @@
+ #include <stdexcept>
+ #include <cerrno>
+ #include <algorithm>
++#include <atomic>
++#ifdef __linux__
++#include <sched.h>
++#endif
+ 
+ #ifdef __has_include
+     #if __has_include(<unistd.h>)
+@@ -499,6 +503,15 @@
+             if (to_read > 0 && ret != 1) {
+                 throw std::runtime_error("unexpectedly reached end of file");
+             }
++#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
++            static const bool drop_cache = []() {
++                const char * e = std::getenv("LLAMA_DROP_PAGE_CACHE");
++                return e != nullptr && std::atoi(e) != 0;
++            }();
++            if (drop_cache && to_read >= (1u << 20)) {
++                (void) posix_fadvise(fileno(fp), (off_t)(read_offset & ~4095ULL), (off_t)((to_read + 8191ULL) & ~4095ULL), POSIX_FADV_DONTNEED);
++            }
++#endif
+         } else {
+             size_t bytes_read = 0;
+             while (bytes_read < len) {
+@@ -574,7 +587,35 @@
+             read_raw_unsafe(buffer.get(), n);
+ 
+             const size_t count = std::min(n - skip, len - copied);
++#ifdef __linux__
++            cpu_set_t orig_cs{};
++            bool      rest_cs = false;
++            if (count >= (1u << 20)) {
++                static const std::pair<int, int> cores = []() -> std::pair<int, int> {
++                    const char * s = std::getenv("LLAMA_NUMA_INTERLEAVE_CORES");
++                    if (!s || !*s) return {-1, -1};
++                    int a = -1, b = -1;
++                    if (std::sscanf(s, "%d,%d", &a, &b) == 2 && a >= 0 && b >= 0 && a < CPU_SETSIZE && b < CPU_SETSIZE) {
++                        return {a, b};
++                    }
++                    return {-1, -1};
++                }();
++                if (cores.first >= 0 && sched_getaffinity(0, sizeof(orig_cs), &orig_cs) == 0) {
++                    static std::atomic<uint64_t> turn{0};
++                    const int target_cpu = (turn.fetch_add(1, std::memory_order_relaxed) & 1ULL) ? cores.second : cores.first;
++                    cpu_set_t cs;
++                    CPU_ZERO(&cs);
++                    CPU_SET(target_cpu, &cs);
++                    rest_cs = (sched_setaffinity(0, sizeof(cs), &cs) == 0);
++                }
++            }
++#endif
+             memcpy(reinterpret_cast<char *>(dest) + copied, reinterpret_cast<char *>(buffer.get()) + skip, count);
++#ifdef __linux__
++            if (rest_cs) {
++                (void) sched_setaffinity(0, sizeof(orig_cs), &orig_cs);
++            }
++#endif
+ 
+             copied += count;
+             skip    = 0;

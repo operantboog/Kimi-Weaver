@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the Strata direct-store source index from the 47 GGUF shard headers of a model directory.
+"""Write the Strata direct-store source index from the GGUF shard headers of a model directory.
 
     python3 generate_source_index.py MODEL_DIR [-o OUT]
 
@@ -8,13 +8,12 @@ The index has 276 tab-separated rows, one for each blk.<L>.ffn_{gate,up,down}_ex
     layer  slab  abs_offset  bytes  "path"
 
 slab is 0 for gate, 1 for up and 2 for down; abs_offset is the tensor's byte offset in its shard file (the
-shard's data section start plus the tensor's offset); bytes is 616 * 2,838,528; path is the shard's absolute
-path, quoted as JSON (which the engine reads with std::quoted). Rows are sorted by layer, then slab. This is
-the format of prepare.py's prepare_index(), which builds the same rows from a sealed forge manifest instead.
+shard's data section start plus the tensor's offset); bytes is <experts> * 2,838,528; path is the shard's
+absolute path, quoted as JSON (which the engine reads with std::quoted). Rows are sorted by layer, then slab.
 
-Each tensor must be IQ2_XXS (GGML type 16), hold exactly 616 * 2,838,528 bytes, and lie inside its file.
-The shards are MODEL_DIR/*-of-00047.gguf, numbered 00001 to 00047, as launch.sh requires. Only the headers
-are read. Without -o the index goes to stdout; with -o it is written to a temporary file and renamed.
+Supports both pruned (616E) and unpruned (896E) uniform IQ2_XXS Kimi K3.1 Pro GGUF packs with any shard
+count (auto-detected from *-of-NNNNN.gguf or a single unsharded .gguf file). Only headers are read.
+Without -o the index goes to stdout; with -o it is written to a temporary file and renamed.
 """
 import argparse
 import json
@@ -25,17 +24,22 @@ import struct
 import sys
 import tempfile
 
-SHARDS = 47
 LAYERS = range(1, 93)
 SLABS = {"gate": 0, "up": 1, "down": 2}
-EXPERTS = 616
+MAX_EXPERTS = 1024
 EXPERT_BYTES = 2_838_528
-TENSOR_BYTES = EXPERTS * EXPERT_BYTES
 IQ2_XXS = 16
 IQ2_XXS_BLOCK, IQ2_XXS_BLOCK_BYTES = 256, 66
 NAME = re.compile(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight")
+SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
 GGUF_MAGIC = b"GGUF"
 DEFAULT_ALIGNMENT = 32
+GGML_TYPE_NAMES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1",
+    10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K",
+    16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL",
+    21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 29: "IQ1_M", 30: "BF16", 39: "MXFP4",
+}
 # GGUF metadata value types -> struct format of a scalar (8 string, 9 array are handled apart)
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
@@ -119,18 +123,48 @@ def iq2_xxs_bytes(dims):
 
 
 def shard_paths(model_dir):
-    shards = sorted(Path(model_dir).glob(f"*-of-{SHARDS:05d}.gguf"))
-    if len(shards) != SHARDS:
-        raise ValueError(f"expected {SHARDS} GGUF shards in {model_dir}, found {len(shards)}")
-    for idx, shard in enumerate(shards, start=1):
-        if not shard.name.endswith(f"-{idx:05d}-of-{SHARDS:05d}.gguf"):
-            raise ValueError(f"shard numbering breaks at #{idx}: {shard.name}")
-    return [shard.resolve() for shard in shards]
+    root = Path(model_dir)
+    if not root.is_dir():
+        raise ValueError(f"model directory not found: {model_dir}")
+    ggufs = sorted(p for p in root.glob("*.gguf") if p.is_file())
+    if not ggufs:
+        raise ValueError(f"no GGUF shards found in {model_dir}")
+
+    sharded = []
+    for p in ggufs:
+        m = SHARD_RE.match(p.name)
+        if m:
+            sharded.append((m.group(1), int(m.group(2)), int(m.group(3)), p))
+
+    if sharded:
+        groups = {}
+        for prefix, idx, total, p in sharded:
+            groups.setdefault((prefix, total), []).append((idx, p))
+        if len(groups) != 1:
+            raise ValueError(f"multiple shard sets found in {model_dir}: {sorted(k[0] for k in groups)}")
+        (_, total), items = next(iter(groups.items()))
+        if total < 1:
+            raise ValueError(f"invalid shard total {total} in {model_dir}")
+        items.sort(key=lambda x: x[0])
+        if len(items) != total:
+            raise ValueError(f"expected {total} GGUF shards in {model_dir}, found {len(items)}")
+        for expected_idx, (idx, shard) in enumerate(items, start=1):
+            if idx != expected_idx:
+                raise ValueError(f"shard numbering breaks at #{expected_idx}: {shard.name}")
+        return [shard.resolve() for _, shard in items]
+
+    # Single unsharded GGUF (excluding auxiliary mmproj/draft files when present)
+    non_aux = [p for p in ggufs if not any(k in p.name.lower() for k in ("mmproj", "dspark", "draft"))]
+    if len(non_aux) == 1:
+        return [non_aux[0].resolve()]
+    raise ValueError(f"could not identify a sharded (*-of-NNNNN.gguf) or single model GGUF in {model_dir}")
 
 
 def build_index(model_dir):
+    shards = shard_paths(model_dir)
     rows = {}
-    for shard in shard_paths(model_dir):
+    experts = None
+    for shard in shards:
         size = shard.stat().st_size
         for name, kind, dims, offset in read_tensors(shard):
             matched = NAME.fullmatch(name)
@@ -140,10 +174,26 @@ def build_index(model_dir):
             if layer not in LAYERS:
                 raise ValueError(f"{shard.name}: {name} is outside layers 1..92")
             if kind != IQ2_XXS:
-                raise ValueError(f"{shard.name}: {name} is GGML type {kind}, not IQ2_XXS ({IQ2_XXS})")
+                tname = GGML_TYPE_NAMES.get(kind, str(kind))
+                raise ValueError(
+                    f"{shard.name}: {name} is GGML type {tname} ({kind}), not IQ2_XXS ({IQ2_XXS}). "
+                    "libk31_strata_direct.so accelerates uniform IQ2_XXS packs (616E or 896E); "
+                    "for mixed-quant GGUFs (e.g. KLX-IQ2_XXS with IQ1_S/IQ2_S layers), run llama-server "
+                    "directly with --cpu-moe --moe-cache-mib <MiB> --moe-cache-cpu-share 0.35 (without K31_STRATA_MOE=1)"
+                )
+            if len(dims) != 3:
+                raise ValueError(f"{shard.name}: {name} has {len(dims)} dimensions {dims}, expected 3")
+            n_exp = int(dims[-1])
+            if not 1 <= n_exp <= MAX_EXPERTS:
+                raise ValueError(f"{shard.name}: {name} has {n_exp} experts, outside 1..{MAX_EXPERTS}")
+            if experts is None:
+                experts = n_exp
+            elif n_exp != experts:
+                raise ValueError(f"{shard.name}: {name} has {n_exp} experts, expected {experts}")
             nbytes = iq2_xxs_bytes(dims)
-            if nbytes != TENSOR_BYTES or dims[-1] != EXPERTS:
-                raise ValueError(f"{shard.name}: {name} has {nbytes} bytes over {dims}, not {EXPERTS} x {EXPERT_BYTES}")
+            expected_bytes = experts * EXPERT_BYTES
+            if nbytes != expected_bytes:
+                raise ValueError(f"{shard.name}: {name} has {nbytes} bytes over {dims}, not {experts} x {EXPERT_BYTES}")
             if offset + nbytes > size:
                 raise ValueError(f"{shard.name}: {name} ends at {offset + nbytes}, past the file's {size} bytes")
             if (layer, slab) in rows:
@@ -153,7 +203,7 @@ def build_index(model_dir):
     if missing:
         raise ValueError(f"{len(missing)} of {len(LAYERS) * len(SLABS)} routed tensors are missing, first {missing[:3]}")
     return "".join(f"{layer}\t{slab}\t{offset}\t{nbytes}\t{json.dumps(str(path), ensure_ascii=False)}\n"
-                   for (layer, slab), (offset, nbytes, path) in sorted(rows.items()))
+                   for (layer, slab), (offset, nbytes, path) in sorted(rows.items())), len(shards), experts
 
 
 def write_atomic(path, text):
@@ -176,12 +226,12 @@ def main(argv=None):
     parser.add_argument("-o", "--output", type=Path, help="write here instead of stdout")
     args = parser.parse_args(argv)
     try:
-        text = build_index(args.model_dir)
+        text, n_shards, n_experts = build_index(args.model_dir)
     except (OSError, ValueError, UnicodeDecodeError, struct.error) as exc:
         raise SystemExit(f"[FATAL] generate_source_index: {exc}")
     if args.output:
         write_atomic(args.output, text)
-        print(f"[Source index] {text.count(chr(10))} rows from {SHARDS} shards -> {args.output}", file=sys.stderr)
+        print(f"[Source index] {text.count(chr(10))} rows ({n_experts} experts) from {n_shards} shard(s) -> {args.output}", file=sys.stderr)
     else:
         sys.stdout.write(text)
 
